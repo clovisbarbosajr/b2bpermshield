@@ -18,6 +18,7 @@ import { clienteDoPortal } from "@/lib/precoDoItem";
 import { catalogCategoryButtons, descendantIds, ancestorChain } from "@/lib/categoryTree";
 
 import { fetchAllRows } from "@/lib/fetchAllRows";
+import QtyInput from "./QtyInput";
 // Espelha EXATAMENTE as colunas do `select` abaixo. `descricao` saiu junto: o
 // catalogo nunca a renderizou (so a ficha do produto renderiza).
 type Produto = {
@@ -751,11 +752,11 @@ const Catalogo = () => {
                 {/* Quantidade + adicionar (produto com variante vai pra página do produto) */}
                 <div className="mt-3 flex gap-2" onClick={(e) => e.stopPropagation()}>
                   {!variantProductIds.has(p.id) && (
-                    <Input type="number" min={Math.max(p.quantidade_minima || 1, 1)}
+                    <QtyInput min={p.quantidade_minima}
                       max={isPreOrder(p) || disponivel(p) <= 0 ? undefined : Math.max(disponivel(p), Math.max(p.quantidade_minima || 1, 1))}
                       value={qtyOf(p)}
                       disabled={!canBuy(p) || isViewer}
-                      onChange={(e) => setQty(p, parseInt(e.target.value))}
+                      onCommit={(n) => setQty(p, n)}
                       className="h-9 w-20 shrink-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none" />
                   )}
                   <Button className={`flex-1 gap-2 h-9 ${noCarrinho(p) ? "bg-green-600 hover:bg-green-700 text-white" : ""}`}
@@ -813,10 +814,10 @@ const Catalogo = () => {
                     </TableCell>
                     <TableCell className="text-center" onClick={(e) => e.stopPropagation()}>
                       {canBuy(p) && !isViewer && !variantProductIds.has(p.id) ? (
-                        <Input type="number" min={Math.max(p.quantidade_minima || 1, 1)}
+                        <QtyInput min={p.quantidade_minima}
                           max={isPreOrder(p) || disponivel(p) <= 0 ? undefined : Math.max(disponivel(p), Math.max(p.quantidade_minima || 1, 1))}
                           value={qtyOf(p)}
-                          onChange={(e) => setQty(p, parseInt(e.target.value))}
+                          onCommit={(n) => setQty(p, n)}
                           className="h-9 w-20 mx-auto [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none" />
                       ) : <span className="text-muted-foreground">—</span>}
                     </TableCell>

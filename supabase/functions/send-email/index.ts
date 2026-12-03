@@ -68,7 +68,33 @@ async function _embedLogo(pdfDoc: PDFDocument, url: string) {
     return await pdfDoc.embedJpg(bytes);
   } catch { return null; }
 }
-async function generateOrderPdf(data: PdfOrderData): Promise<Uint8Array> {
+// As fontes padrao do pdf-lib so codificam WinAnsi: qualquer outro caractere
+// (emoji, "″", "≥") LANCA, e o pedido ficava sem PDF. Troca antes de desenhar.
+const _WINANSI = /^[\x20-\x7E\xA0-\xAC\xAE-\xFF€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ]$/;
+const _TROCAS: Record<string, string> = { "″": '"', "′": "'", "≥": ">=", "≤": "<=", "−": "-", "‐": "-", "‑": "-", "→": "->", "⁄": "/", "\u00AD": "-" };
+function _winAnsi(v: unknown): string {
+  const s = String(v ?? "").normalize("NFC").replace(/\r\n?/g, "\n").replace(/[\p{M}\u200D]/gu, "");
+  return Array.from(s, (c) => {
+    if (c === "\n" || _WINANSI.test(c)) return c;
+    if (_TROCAS[c]) return _TROCAS[c];
+    if (/\s/.test(c)) return " ";
+    const base = Array.from(c.normalize("NFKD").replace(/\p{M}/gu, ""), (b) => _TROCAS[b] ?? b).join("");
+    return base && Array.from(base).every((b) => _WINANSI.test(b)) ? base : "?";
+  }).join("");
+}
+function _pdfSeguro(d: PdfOrderData): PdfOrderData {
+  const linha = (v: unknown) => _winAnsi(v).replace(/\n/g, " ");
+  return {
+    ...d,
+    orderNumber: linha(d.orderNumber), orderDate: linha(d.orderDate), poNumber: linha(d.poNumber),
+    deliveryDate: linha(d.deliveryDate), customerName: linha(d.customerName), customerContact: linha(d.customerContact),
+    customerEmail: linha(d.customerEmail), companyName: linha(d.companyName), companyEmail: linha(d.companyEmail),
+    customerAddress: _winAnsi(d.customerAddress), companyAddress: _winAnsi(d.companyAddress), notes: _winAnsi(d.notes),
+    items: d.items.map((i) => ({ ...i, sku: linha(i.sku), name: linha(i.name) })),
+  };
+}
+async function generateOrderPdf(bruto: PdfOrderData): Promise<Uint8Array> {
+  const data = _pdfSeguro(bruto);
   const pdfDoc = await PDFDocument.create();
   const bold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const regular = await pdfDoc.embedFont(StandardFonts.Helvetica);
@@ -241,7 +267,7 @@ function templateApproval(customerName: string, loginUrl: string) {
   return wrapTemplate(`
 <h2 style="color:#1a7fbd;">Your account has been approved!</h2>
 <p>Your account has been approved and you can now see all our products and place your orders.</p>
-<p><a href="${loginUrl}" style="display:inline-block;background:#1a7fbd;color:#fff;padding:10px 24px;border-radius:4px;text-decoration:none;font-weight:bold;">Login</a></p>
+<p><a href="${esc(loginUrl)}" style="display:inline-block;background:#1a7fbd;color:#fff;padding:10px 24px;border-radius:4px;text-decoration:none;font-weight:bold;">Login</a></p>
 `);
 }
 
@@ -497,7 +523,7 @@ function templateNewRegistrationAdmin(customerName: string, customerEmail: strin
 // Template 6: Set password instructions (new customer invited by admin)
 function templateSetPassword(customerName: string, resetLink: string) {
   return wrapTemplate(`
-<h2 style="color:#1a7fbd;">Welcome ${customerName}!</h2>
+<h2 style="color:#1a7fbd;">Welcome ${esc(customerName)}!</h2>
 <p>You can now place your orders online</p>
 <p>Please use the following link to set your password at ${COMPANY_NAME}</p>
 <p><a href="${resetLink}" style="display:inline-block;background:#1a7fbd;color:#fff;padding:10px 24px;border-radius:4px;text-decoration:none;font-weight:bold;">Set my password and login</a></p>
@@ -510,7 +536,7 @@ function templateSetPassword(customerName: string, resetLink: string) {
 function templateMagicLink(customerName: string, magicLink: string) {
   return wrapTemplate(`
 <h2 style="color:#1a7fbd;">Your One-Time Login Link</h2>
-<p>Hello ${customerName || ""},</p>
+<p>Hello ${esc(customerName)},</p>
 <p>Click the link below to log in. <strong>This link expires in 5 minutes.</strong></p>
 <p><a href="${magicLink}" style="display:inline-block;background:#1a7fbd;color:#fff;padding:10px 24px;border-radius:4px;text-decoration:none;font-weight:bold;">Login Now</a></p>
 <p style="font-size:12px;color:#888;">${magicLink}</p>
@@ -522,7 +548,7 @@ function templateMagicLink(customerName: string, magicLink: string) {
 function templatePasswordReset(customerName: string, resetLink: string) {
   return wrapTemplate(`
 <h2 style="color:#1a7fbd;">Password Reset Request</h2>
-<p>Hello ${customerName || ""},</p>
+<p>Hello ${esc(customerName)},</p>
 <p>We received a request to reset your password. Click the button below to set a new password:</p>
 <p><a href="${resetLink}" style="display:inline-block;background:#1a7fbd;color:#fff;padding:10px 24px;border-radius:4px;text-decoration:none;font-weight:bold;">Reset My Password</a></p>
 <p style="font-size:12px;color:#888;">${resetLink}</p>
@@ -690,6 +716,93 @@ async function sendEmailResilient(
   return { ok: false, error: errors.join(" | ") || "nenhum provedor de email disponível (configure RESEND_API_KEY ou SMTP_PASSWORD)", resendError };
 }
 
+// Copia de src/lib/ruaComNumero.ts (o deploy nao leva `src/`); o teste desta
+// pasta reprova se divergirem. Igual em generate-pdf/index.ts.
+function ruaComNumero(logradouro?: string | null, numero?: string | null): string {
+  const escapar = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const FIM = String.raw`(?=$|[\s,;)]|\.(?:\s|$))`;
+  const UNIDADE = String.raw`(?:#|\b(?:ste|suite|unit|apt)\b\.?)\s*#?\s*`;
+  const rua = (logradouro ?? "").trim();
+  const n = (numero ?? "").trim();
+  if (!n.replace(/[#\s,;.]/g, "")) return rua;
+  if (!rua) return n;
+  const nomeDeVia = /^\d+[a-z]?\s+mile\b/i.test(rua); // "7 Mile Road" e nome de via
+  if (!nomeDeVia && new RegExp(`^${escapar(n)}${FIM}`, "i").test(rua)) return rua;
+  if (nomeDeVia || !/^\d+[a-z]?\s/i.test(rua)) return `${n} ${rua}`;
+  const solto = n.replace(new RegExp(`^${UNIDADE}`, "i"), "") || n;
+  if (new RegExp(`${UNIDADE}${escapar(solto)}${FIM}`, "i").test(rua)) return rua;
+  return /^(?:ste|suite|unit|apt)\b/i.test(n) ? `${rua} ${n}` : `${rua} #${solto}`;
+}
+
+// Endereco de ENTREGA, mesma regra para o PDF e o corpo do e-mail: o endereco
+// escolhido no pedido > campos do proprio pedido > cadastro do cliente.
+function enderecoDoPedido(ship: any, ord: any, cust: any) {
+  const junta = (...p: unknown[]) => p.filter(Boolean).join(" ");
+  return ship
+    ? { endereco: junta(ruaComNumero(ship.logradouro ?? ship.endereco, ship.numero), ship.complemento), cidade: ship.cidade, estado: ship.estado, cep: ship.cep }
+    : {
+      endereco: junta(ord.endereco ?? cust.endereco, ord.endereco2 ?? cust.endereco2),
+      cidade: ord.cidade ?? cust.cidade, estado: ord.estado ?? cust.estado, cep: ord.zip ?? ord.cep ?? cust.cep,
+    };
+}
+
+const TIPOS_COM_PEDIDO = new Set(["new_order_admin", "new_order_customer", "order_status_change"]);
+
+// E-mails ao cliente que as telas de pedido/ficha de manager e warehouse
+// disparam, e a permissao que cada um exige. Nada alem destes.
+const PERMISSOES_DA_EQUIPE: Record<string, string[]> = {
+  order_status_change: ["change_order_status", "edit_orders"],
+  new_order_customer: ["create_orders"],
+  approval: ["approve_customers"],
+  rejection: ["approve_customers"],
+};
+// Espelho de DEFAULT_PERMISSIONS (src/lib/permissions.ts), so as chaves usadas
+// aqui; o teste desta pasta reprova se os dois divergirem.
+const PADRAO_DA_EQUIPE: Record<string, Record<string, boolean>> = {
+  manager: { view_orders: true, change_order_status: true, edit_orders: true, create_orders: true, approve_customers: true },
+  warehouse: { view_orders: true, change_order_status: true, edit_orders: false, create_orders: false, approve_customers: false },
+};
+
+// Pedido, itens e cliente COMO ESTAO GRAVADOS. E daqui que saem o e-mail e o PDF:
+// linhas, precos e totais vindos do corpo da requisicao nao valem.
+type PedidoDb = { motivo: string; order?: undefined; items?: undefined; cliente?: undefined }
+  | { motivo?: undefined; order: any; items: any[]; cliente: any };
+async function carregarPedido(db: any, informado: any): Promise<PedidoDb> {
+  const id = informado?.id ?? null, numero = informado?.numero ?? null;
+  if (id === null && numero === null) return { motivo: "pedido nao encontrado" };
+  const consulta = db.from("pedidos").select("*");
+  const { data: linhas, error } = await (id !== null ? consulta.eq("id", String(id)) : consulta.eq("numero", Number(numero))).limit(2);
+  if (error) return { motivo: "nao foi possivel checar o pedido: " + error.message };
+  if (!linhas?.length) return { motivo: "pedido nao encontrado" };
+  if (linhas.length > 1) return { motivo: "numero de pedido ambiguo" };
+  const order = linhas[0];
+
+  const items: any[] = [];
+  for (let de = 0; ; de += 1000) {
+    const { data, error: itensErr } = await db.from("pedido_itens")
+      .select("*").eq("pedido_id", order.id).order("created_at").order("id").range(de, de + 999);
+    if (itensErr) return { motivo: "nao foi possivel ler os itens do pedido: " + itensErr.message };
+    items.push(...(data ?? []));
+    if ((data?.length ?? 0) < 1000) break;
+  }
+
+  let cliente: any = {};
+  if (order.cliente_id) {
+    const { data, error: cliErr } = await db.from("clientes")
+      .select("nome, empresa, email, endereco, endereco2, cidade, estado, cep, telefone, parent_customer_id")
+      .eq("id", order.cliente_id).maybeSingle();
+    if (cliErr) return { motivo: "nao foi possivel ler o cliente do pedido: " + cliErr.message };
+    cliente = data ?? {};
+  }
+  let ship: any = null;
+  if (order.endereco_entrega_id) {
+    const { data, error: endErr } = await db.from("enderecos").select("*").eq("id", order.endereco_entrega_id).maybeSingle();
+    if (endErr) return { motivo: "nao foi possivel ler o endereco de entrega: " + endErr.message };
+    ship = data;
+  }
+  return { order, items, cliente: { ...cliente, ...enderecoDoPedido(ship, order, cliente) } };
+}
+
 // ─── Main handler ─────────────────────────────────────────────────────────────
 // `_` e `%` sao CURINGAS no ILIKE do Postgres, e `_` e comum em e-mail. Sem
 // escapar, "a_b@x.com" casa tambem com "aXb@x.com": a consulta pode achar a
@@ -838,22 +951,27 @@ Deno.serve(async (req) => {
     let isAdmin = viaCron || viaService;
     let callerEmail = "";            // email do usuário LOGADO (se houver sessão)
     let isLoggedIn = viaCron || viaService;
-    let isStaffCaller = false;       // admin/manager/warehouse: so para VER o motivo da recusa
+    let isStaffCaller = false;       // admin/manager/warehouse
+    let papelEquipe: { role: string; permissions?: Record<string, boolean> | null } | null = null;
+    let callerId = "";
+    let userClient: any = null;        // JWT do chamador: leituras sob RLS
     if (!isAdmin) {
-      const userClient = createClient(
+      userClient = createClient(
         Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY") ?? "",
         { global: { headers: { Authorization: authHeader } } },
       );
       const { data: { user } } = await userClient.auth.getUser();
       if (user) {
         isLoggedIn = true;
+        callerId = user.id;
         callerEmail = (user.email ?? "").trim().toLowerCase();
         const { data: adminRow } = await adminClient.from("user_roles")
           .select("role").eq("user_id", user.id).eq("role", "admin").maybeSingle();
         isAdmin = !!adminRow;
         const { data: staffRow } = await adminClient.from("user_roles")
-          .select("role").eq("user_id", user.id).in("role", ["admin", "manager", "warehouse"]).limit(1).maybeSingle();
+          .select("role, permissions").eq("user_id", user.id).in("role", ["admin", "manager", "warehouse"]).limit(1).maybeSingle();
         isStaffCaller = !!staffRow;
+        papelEquipe = staffRow ?? null;
       }
     }
     const isPrivilegedCaller = viaCron || viaService || isAdmin;
@@ -915,7 +1033,8 @@ Deno.serve(async (req) => {
 
     // ── SEGURANÇA 1: tipos privilegiados (email 100% arbitrário / links de auth)
     //    e `toOverride` (destino arbitrário do Resend) só admin/cron/service.
-    const PRIVILEGED_TYPES = new Set(["raw", "set_password", "magic_link", "admin_alert"]);
+    //    `new_registration_admin` so sai do register-customer (service) e do teste do admin.
+    const PRIVILEGED_TYPES = new Set(["raw", "set_password", "magic_link", "admin_alert", "new_registration_admin"]);
     if ((PRIVILEGED_TYPES.has(type) || body.toOverride) && !isPrivilegedCaller) {
       return new Response(JSON.stringify({ error: "Not authorized for this email type" }),
         { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
@@ -925,7 +1044,7 @@ Deno.serve(async (req) => {
     //    body. A anon key está no bundle do front, então sem trava qualquer um
     //    mandava email com a marca/domínio da empresa pra qualquer vítima.
     //    • customer-facing (destino = email do cliente/body): só admin/service/cron,
-    //      OU o próprio usuário logado mandando pra ELE MESMO (checkout do cliente).
+    //      OU a confirmação de pedido pro e-mail de LOGIN do chamador (checkout).
     //    • admin-facing (destino = emails do admin da config, não do body): exige
     //      ao menos um chamador logado/servidor (evita spam anônimo ao admin).
     const CUSTOMER_FACING = new Set([
@@ -939,38 +1058,114 @@ Deno.serve(async (req) => {
     // `customer.email` — campos DIFERENTES. Sem a re-validação dava pra passar o
     // próprio email em `customerEmail` (aprova) e a vítima em `customer.email` (envia).
     let ownEmailsForGate: Set<string> | null = null;
-    if (CUSTOMER_FACING.has(type) && !isPrivilegedCaller) {
-      // Aceita se o destino for o email de LOGIN do chamador OU o email da FICHA
-      // dele em `clientes` (cobre cliente cujo email de cadastro difere do login,
-      // sub-usuário, migrado). Só bloqueia relay pra terceiro de verdade.
-      const ownEmails = new Set<string>();
-      if (callerEmail) ownEmails.add(callerEmail);
-      if (isLoggedIn) {
-        try {
-          const uc = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY") ?? "",
-            { global: { headers: { Authorization: authHeader } } });
-          const { data: { user: u2 } } = await uc.auth.getUser();
-          if (u2) {
-            const { data: cliRow } = await adminClient.from("clientes")
-              .select("email").eq("user_id", u2.id).maybeSingle();
-            if (cliRow?.email) ownEmails.add(String(cliRow.email).trim().toLowerCase());
-          }
-        } catch (_e) { /* mantém só o email de login */ }
+    const norm = (v: unknown) => String(v ?? "").trim().toLowerCase();
+    // Confirmacao de pedido recusada fica no log: senao o cliente so "nao recebe".
+    const naoAutorizado = async (erro = "Not authorized: recipient must be your own account") => {
+      if (type === "new_order_customer" && isLoggedIn) {
+        await adminClient.from("notification_log").insert({
+          event: type, channel: "email", recipient: bodyRecipient || "-",
+          status: "failed", error: "NAO ENVIADO — " + erro, payload: { bloqueado: true },
+        });
       }
-      if (!bodyRecipient || !ownEmails.has(bodyRecipient)) {
-        return new Response(JSON.stringify({ error: "Not authorized: recipient must be your own account" }),
-          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      return new Response(JSON.stringify({ error: erro }),
+        { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    };
+    // Mesma regra de `permissoesDoPapel`: chave gravada vence o default do papel.
+    const pode = (chave: string) => {
+      if (!papelEquipe) return false;
+      if (papelEquipe.role === "admin") return true;
+      const gravadas = papelEquipe.permissions ?? {};
+      return (chave in gravadas ? gravadas[chave] : PADRAO_DA_EQUIPE[papelEquipe.role]?.[chave]) === true;
+    };
+    // So para chamador logado: anonimo nao dispara consulta de pedido.
+    const pedidoDb = TIPOS_COM_PEDIDO.has(type) && isLoggedIn ? await carregarPedido(adminClient, body.order) : null;
+
+    // Manager/warehouse: libera SO os tipos das telas deles, com permissao, e so
+    // quando o BANCO confirma o destinatario (cliente do pedido / ficha). O
+    // conteudo que viria do corpo e trocado pelo do banco.
+    if (CUSTOMER_FACING.has(type) && !isPrivilegedCaller && PERMISSOES_DA_EQUIPE[type]?.some(pode)) {
+      if (TIPOS_COM_PEDIDO.has(type)) {
+        const alvo = norm(body.customer?.email);
+        if (alvo && norm(pedidoDb?.cliente?.email) === alvo) ownEmailsForGate = new Set([alvo]);
+      } else {
+        const alvo = norm(body.customerEmail);
+        if (alvo) {
+          const { data: ficha, error: fichaErr } = await adminClient.from("clientes")
+            .select("nome, empresa, is_active").ilike("email", likeEscape(alvo))
+            .eq("status", type === "approval" ? "ativo" : "rejeitado").limit(1).maybeSingle();
+          if (!fichaErr && ficha && (type !== "approval" || ficha.is_active !== false)) {
+            body.customerEmail = alvo;
+            body.customerName = ficha.nome || ficha.empresa || "";
+            body.loginUrl = undefined; // link vindo do corpo = phishing com a marca da empresa
+            ownEmailsForGate = new Set([alvo]);
+          }
+        }
+      }
+    }
+
+    if (CUSTOMER_FACING.has(type) && !isPrivilegedCaller && !ownEmailsForGate) {
+      // Fora das telas de equipe, o cliente so dispara a confirmacao do pedido, e so
+      // para o e-mail do LOGIN. O e-mail da ficha NAO vale: o proprio cliente edita
+      // aquela coluna, e apontando para um terceiro virava relay.
+      const tipoProprio = type === "new_order_customer" || (type === "order_status_change" && isStaffCaller);
+      if (!tipoProprio || !callerEmail || bodyRecipient !== callerEmail) return await naoAutorizado();
+      const ownEmails = new Set([callerEmail]);
+      // Como o conteudo agora vem do banco, o PEDIDO tambem tem de ser da conta
+      // de quem chama: sem isto, um UUID alheio devolvia os itens de outro cliente.
+      if (pedidoDb?.order && !pode("view_orders")) {
+        const raiz = pedidoDb.cliente.parent_customer_id ?? pedidoDb.order.cliente_id;
+        if (!raiz) return await naoAutorizado();
+        const { data: conta, error: contaErr } = await adminClient.from("clientes")
+          .select("email, user_id").or(`id.eq.${raiz},parent_customer_id.eq.${raiz}`);
+        const daConta = (conta ?? []).some((c: any) =>
+          (callerId && c.user_id === callerId) || (callerEmail && norm(c.email) === callerEmail));
+        if (contaErr || !daConta) return await naoAutorizado();
       }
       ownEmailsForGate = ownEmails;
     }
-    if (ADMIN_FACING.has(type) && !isLoggedIn) {
+    // Status so e avisado por tela de equipe ou pelo servidor.
+    if ((ADMIN_FACING.has(type) && !isLoggedIn)
+      || (type === "order_status_change" && !isPrivilegedCaller && !isStaffCaller)) {
       return new Response(JSON.stringify({ error: "Not authorized for this email type" }),
         { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+    // Cliente so dispara e-mail de pedido que ELE consegue ler: a RLS (lida com o
+    // JWT dele) conhece `can_view_full_history`; o filtro de familia acima, nao.
+    if (pedidoDb?.order && !isPrivilegedCaller && !isStaffCaller) {
+      const { data: visivel, error: visivelErr } = await userClient
+        .from("pedidos").select("id").eq("id", pedidoDb.order.id);
+      if (visivelErr || !visivel?.length) {
+        if (visivelErr) console.error("[send-email] nao consegui conferir o acesso ao pedido:", visivelErr.message);
+        return await naoAutorizado("Not authorized for this order");
+      }
     }
 
     const respostaGenericaAuth = () => new Response(JSON.stringify({ success: true }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
+    // Link que NAO saiu: equipe/servidor recebe a verdade; anonimo, a generica.
+    const semLink = (motivo: string) => verMotivoDaRecusa
+      ? new Response(JSON.stringify({ skipped: true, blocked: true, reason: motivo, type }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" } })
+      : respostaGenericaAuth();
+
+    // Pedido, itens, cliente e endereco SEMPRE do banco; do corpo so sobra o
+    // e-mail do destinatario nos tipos ao cliente (ja conferido pelos gates).
+    if (pedidoDb) {
+      if (!pedidoDb.order) {
+        await adminClient.from("notification_log").insert({
+          event: type, channel: "email", recipient: body.customer?.email || "-",
+          status: "failed", error: "NAO ENVIADO — " + pedidoDb.motivo, payload: { bloqueado: true },
+        });
+        return new Response(JSON.stringify({ skipped: true, blocked: true, reason: pedidoDb.motivo, type }),
+          { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+      const destino = CUSTOMER_FACING.has(type) ? body.customer?.email : "";
+      body.customer = { ...pedidoDb.cliente, email: destino || pedidoDb.cliente.email };
+      body.order = pedidoDb.order;
+      body.items = pedidoDb.items;
+      if (!isPrivilegedCaller) body.newStatus = pedidoDb.order.status;
+    }
 
     // ── Route by email type ──────────────────────────────────────────────────
     let to = "";
@@ -1028,7 +1223,9 @@ Deno.serve(async (req) => {
           const emailDono = String(dono.email ?? "").trim().toLowerCase();
 
           // (c) STAFF: enderecos que o proprio dono configurou para receber copia.
-          const enderecosStaff = [config?.email_new_orders, config?.email_contato, config?.bcc_outgoing_emails]
+          // O destino avulso do Resend (`toOverride`) foi ESCOLHIDO por quem tem
+          // privilegio, entao tambem tem direito ao anexo.
+          const enderecosStaff = [config?.email_new_orders, config?.email_contato, config?.bcc_outgoing_emails, isPrivilegedCaller ? body.toOverride : null]
             .filter(Boolean)
             .flatMap((v: any) => String(v).split(/[;,]/))
             .map((v: string) => v.trim().toLowerCase())
@@ -1095,14 +1292,9 @@ Deno.serve(async (req) => {
         // do pedido > campos do próprio pedido > cadastro do cliente. Assim o PDF
         // nunca vem mais vazio que o email.
         // Organiza em 3 linhas: (rua + número/complemento) / (cidade, estado) / (zip).
-        const street = ship
-          ? [ship.logradouro ?? ship.endereco, ship.complemento].filter(Boolean).join(" ")
-          : [ord.endereco ?? cust.endereco, ord.endereco2 ?? cust.endereco2].filter(Boolean).join(" ");
-        const cityState = ship
-          ? [ship.cidade, ship.estado].filter(Boolean).join(", ")
-          : [ord.cidade ?? cust.cidade, ord.estado ?? cust.estado].filter(Boolean).join(", ");
-        const zip = ship ? ship.cep : (ord.zip ?? ord.cep ?? cust.cep);
-        const customerAddress = [street, cityState, zip].filter(Boolean).join("\n");
+        const entrega = enderecoDoPedido(ship, ord, cust);
+        const cityState = [entrega.cidade, entrega.estado].filter(Boolean).join(", ");
+        const customerAddress = [entrega.endereco, cityState, entrega.cep].filter(Boolean).join("\n");
 
         // Itens: se não vierem no argumento (ex.: email de atualização de status,
         // que chama com []), BUSCA do banco pelo order.id — senão o PDF sairia com
@@ -1154,7 +1346,7 @@ Deno.serve(async (req) => {
       to = customerEmail;
       ({ subject, html } = customOr("approval", {
         customerName: esc(customerName ?? ""), customerEmail: esc(customerEmail ?? ""),
-        loginUrl: loginUrl || `${COMPANY_SITE}customers-login`,
+        loginUrl: esc(loginUrl || `${COMPANY_SITE}customers-login`),
         companyName: config?.nome_empresa || COMPANY_NAME, companyEmail: config?.email_contato || COMPANY_EMAIL,
       }, "Your account has been approved!", templateApproval(customerName, loginUrl || `${COMPANY_SITE}customers-login`)));
     } else if (type === "waiting_approval") {
@@ -1172,7 +1364,9 @@ Deno.serve(async (req) => {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
-      const { order, customer, items, adminEmail } = body;
+      const { order, customer, items } = body;
+      // Destinatario vindo do corpo so de admin/cron/service (teste de e-mail).
+      const adminEmail = isPrivilegedCaller ? body.adminEmail : undefined;
       // email_new_orders = comma-separated admin notification emails; fallback to single adminEmail / email_contato
       const adminEmails = parseEmails(config?.email_new_orders) || [];
       to = body.toOverride || (adminEmails.length ? adminEmails : adminEmail || config?.email_contato || COMPANY_EMAIL);
@@ -1190,7 +1384,7 @@ Deno.serve(async (req) => {
         customerName: esc(customer.empresa || customer.nome || ""),
         customerContact: esc((customer.empresa && customer.nome && customer.nome !== customer.empresa) ? customer.nome : ""),
         customerEmail: esc(customer.email ?? ""),
-        customerAddress: esc([customer.endereco, customer.cidade, customer.estado].filter(Boolean).join(", ")),
+        customerAddress: esc([customer.endereco, customer.cidade, customer.estado, customer.cep].filter(Boolean).join(", ")),
         grossTotal: `$${Number(order.total ?? 0).toFixed(2)}`, subtotal: `$${Number(order.subtotal ?? 0).toFixed(2)}`,
         discount: order.desconto ? `-$${Number(order.desconto).toFixed(2)}` : "$0.00",
         shippingCosts: order.shipping_costs ? `$${Number(order.shipping_costs).toFixed(2)}` : "$0.00",
@@ -1265,7 +1459,7 @@ Deno.serve(async (req) => {
           customerName: esc(customer.empresa || customer.nome || ""),
           customerContact: esc((customer.empresa && customer.nome && customer.nome !== customer.empresa) ? customer.nome : ""),
           customerEmail: esc(customer.email ?? ""),
-          customerAddress: esc([customer.endereco, customer.cidade, customer.estado].filter(Boolean).join(", ")),
+          customerAddress: esc([customer.endereco, customer.cidade, customer.estado, customer.cep].filter(Boolean).join(", ")),
           itemsTable, subtotal: `$${Number(order.subtotal ?? 0).toFixed(2)}`,
           discount: order.desconto ? `-$${Number(order.desconto).toFixed(2)}` : "$0.00",
           shippingCosts: order.shipping_costs ? `$${Number(order.shipping_costs).toFixed(2)}` : "$0.00",
@@ -1334,7 +1528,8 @@ Deno.serve(async (req) => {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
-      const { customerEmail, customerName, empresa, adminEmail } = body;
+      const { customerEmail, customerName, empresa } = body;
+      const adminEmail = isPrivilegedCaller ? body.adminEmail : undefined;
       // email_new_customer = comma-separated emails for new customer alerts
       const customerAdminEmails = parseEmails(config?.email_new_customer) || [];
       to = customerAdminEmails.length ? customerAdminEmails : adminEmail || config?.email_contato || COMPANY_EMAIL;
@@ -1401,7 +1596,7 @@ Deno.serve(async (req) => {
           .gte("created_at", new Date(Date.now() - 15 * 60 * 1000).toISOString());
         if ((count ?? 0) >= 3) {
           console.log(`[send-email] password_reset: limite de 15min atingido para ${resetEmailNorm}`);
-          return respostaGenericaAuth();
+          return semLink("too many requests for this e-mail — wait 15 minutes");
         }
       }
 
@@ -1460,7 +1655,7 @@ Deno.serve(async (req) => {
       if (linkError) {
         // Don't reveal if the user doesn't exist — just return success silently
         console.log(`[send-email] password_reset: user not found or error for ${resetEmailNorm}:`, linkError.message);
-        return respostaGenericaAuth();
+        return semLink(`could not generate the access link: ${linkError.message}`);
       }
       // Build the proper redirect URL with token hash
       const actionLink = linkData?.properties?.action_link || "";
@@ -1483,8 +1678,7 @@ Deno.serve(async (req) => {
       // revela se o email é cadastrado). NÃO privilegiado: só envia pro
       // PRÓPRIO email informado, e só se for cliente ativo.
       const emailReq = String(body.email ?? "").trim().toLowerCase();
-      const generic = respostaGenericaAuth;
-      if (!emailReq || !emailReq.includes("@")) return generic();
+      if (!emailReq || !emailReq.includes("@")) return semLink("invalid e-mail address");
 
       // ENUMERACAO DE E-MAIL (A10)
       //
@@ -1512,7 +1706,7 @@ Deno.serve(async (req) => {
           .gte("created_at", new Date(Date.now() - 15 * 60 * 1000).toISOString());
         if ((count ?? 0) >= 3) {
           console.log(`[send-email] request_magic_link: limite de 15min atingido para ${emailReq}`);
-          return generic();
+          return semLink("too many requests for this e-mail — wait 15 minutes");
         }
       }
 
@@ -1521,7 +1715,7 @@ Deno.serve(async (req) => {
         .ilike("email", likeEscape(emailReq)).limit(1).maybeSingle();
       if (!cli || cli.status !== "ativo" || cli.is_active === false) {
         console.log(`[send-email] request_magic_link: no active customer for ${emailReq}`);
-        return generic();
+        return semLink("there is no active customer with this e-mail (pending or inactive accounts get no login link)");
       }
 
       // redirect seguro — mesma allow-list do password_reset
@@ -1587,7 +1781,7 @@ Deno.serve(async (req) => {
         const { data: created, error: cErr } = await adminClient.auth.admin.createUser({ email: emailReq, email_confirm: true });
         if (cErr || !created?.user) {
           console.log(`[send-email] request_magic_link: provisioning failed for ${emailReq}: ${cErr?.message}`);
-          return generic();
+          return semLink(`could not create the login: ${cErr?.message ?? "unknown error"}`);
         }
         await adminClient.from("clientes").update({ user_id: created.user.id }).eq("id", cli.id).is("user_id", null);
         await adminClient.from("user_roles").upsert({ user_id: created.user.id, role: "cliente" }, { onConflict: "user_id" });
@@ -1596,7 +1790,7 @@ Deno.serve(async (req) => {
         });
         if (linkRes.error) {
           console.log(`[send-email] request_magic_link: generateLink still failing for ${emailReq}: ${linkRes.error.message}`);
-          return generic();
+          return semLink(`could not generate the login link: ${linkRes.error.message}`);
         }
       }
       to = emailReq;
@@ -1657,11 +1851,43 @@ Deno.serve(async (req) => {
       const resolved = (Array.isArray(to) ? to : [to])
         .map((t) => String(t ?? "").trim().toLowerCase()).filter(Boolean);
       const alien = resolved.filter((t) => !ownEmailsForGate!.has(t));
-      if (!resolved.length || alien.length) {
-        return new Response(JSON.stringify({ error: "Not authorized: recipient must be your own account" }),
-          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-      }
+      if (!resolved.length || alien.length) return await naoAutorizado();
     }
+
+    // RESERVA ATOMICA (`reservar_envio`, 20261202150000). As checagens por
+    // contagem no `notification_log` leem antes de qualquer envio gravar: 50
+    // chamadas em paralelo passavam juntas. Antes do SQL ser publicado a RPC nao
+    // existe e vale o comportamento anterior; qualquer outro erro NAO envia.
+    const reservar = async (chave: string, max: number, segundos: number): Promise<{ ok: boolean; id?: number; motivo?: string }> => {
+      try {
+        const { data, error } = await (adminClient as any)
+          .rpc("reservar_envio", { _chave: chave, _max: max, _segundos: segundos });
+        if (error) {
+          if (error.code === "PGRST202" || error.code === "42883") {
+            console.warn("[send-email] reservar_envio ainda nao existe no banco — sem reserva atomica");
+            return { ok: true };
+          }
+          console.error("[send-email] reservar_envio falhou:", error.message);
+          return { ok: false, motivo: "checagem de duplicidade falhou: " + error.message };
+        }
+        return data ? { ok: true, id: data } : { ok: false };
+      } catch (e) {
+        console.error("[send-email] reservar_envio indisponivel:", e);
+        return { ok: false, motivo: "checagem de duplicidade indisponivel: " + String((e as any)?.message ?? e) };
+      }
+    };
+    const naoReservado = async (motivo: string) => {
+      await adminClient.from("notification_log").insert({
+        event: type, channel: "email", recipient: Array.isArray(to) ? to.join(", ") : String(to),
+        status: "failed", error: "NAO ENVIADO — " + motivo, payload: { bloqueado: true },
+      });
+      return new Response(JSON.stringify({ skipped: true, blocked: true, reason: motivo, type }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    };
+    let reservaDoPedido: number | undefined;
+    const soltarReserva = async () => {
+      if (reservaDoPedido !== undefined) await adminClient.from("envio_reserva").delete().eq("id", reservaDoPedido);
+    };
 
     // TORNEIRA + TETO — antes de QUALQUER envio, inclusive o fallback
     // Office365/SMTP. Isto e importante: o que sai pelo SMTP NAO aparece no
@@ -1760,6 +1986,25 @@ Deno.serve(async (req) => {
         }
       }
       let bloqueio: string | null = null;
+      if (AUTENTICACAO.has(type)) {
+        const destino = String((Array.isArray(to) ? to[0] : to) ?? "").trim().toLowerCase();
+        const r = await reservar("auth:" + destino, 3, 15 * 60);
+        if (!r.ok) {
+          // Erro da checagem (`motivo`) vai para o log mesmo de anonimo; a resposta dele nao muda.
+          const falha = r.motivo ? await naoReservado(r.motivo) : null;
+          if (!verMotivoDaRecusa) return respostaGenericaAuth();
+          return falha ?? await naoReservado("muitos pedidos para este e-mail — aguarde alguns minutos");
+        }
+      }
+      // CONFIRMACAO DE PEDIDO: uma vez por pedido + tipo + destinatario. Reenvio
+      // manual (`force` de equipe) e chamador privilegiado nao entram na conta.
+      if ((type === "new_order_customer" || type === "new_order_admin")
+        && !isPrivilegedCaller && !(isStaffCaller && body.force === true)) {
+        const destinos = (Array.isArray(to) ? to : [to]).map((t) => String(t).trim().toLowerCase()).sort().join(",");
+        const r = await reservar(`pedido:${type}:${body.order?.id}:${destinos}`, 1, 365 * 24 * 60 * 60);
+        if (!r.ok) return await naoReservado(r.motivo ?? "this order e-mail was already sent to this recipient");
+        reservaDoPedido = r.id;
+      }
       try {
         const { data: perm, error: permErr } = await (adminClient as any)
           .rpc("envio_permitido", { _canal: canalTeto });
@@ -1769,6 +2014,7 @@ Deno.serve(async (req) => {
         bloqueio = "checagem de teto indisponivel: " + String((e as any)?.message ?? e);
       }
       if (bloqueio) {
+        await soltarReserva(); // nada saiu: o pedido pode ser reenviado depois
         await adminClient.from("notification_log").insert({
           event: type, channel: "email",
           recipient: Array.isArray(to) ? to.join(", ") : String(to),
@@ -1792,6 +2038,7 @@ Deno.serve(async (req) => {
       orderPdfAttachment ? [orderPdfAttachment] : undefined,
     );
     const toDisplay = Array.isArray(to) ? to.join(", ") : to;
+    if (!result.ok) await soltarReserva();
 
     // AGORA sim: o link saiu, entao a senha do squat pode morrer. Falhar aqui NAO
     // vira erro para o chamador — impedir o envio daria ao atacante uma forma de

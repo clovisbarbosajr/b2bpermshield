@@ -4,6 +4,7 @@ import { supabase } from "@/integrations/supabase/client";
 import type { TablesUpdate } from "@/integrations/supabase/types";
 import AdminLayout from "@/components/layouts/AdminLayout";
 import { useAuth } from "@/contexts/AuthContext";
+import { nadaFoiEscrito } from "@/lib/linhaAfetada";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -16,10 +17,29 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { gravarComToken } from "@/lib/gravarComToken";
+import { avisoDeMudanca, condicaoDoCarregado, mudadosPorFora, soAlterados } from "@/lib/gravaSoAlterado";
+import { keepUnsaved } from "@/lib/orderDetailDraft";
 import { motivoDaEdge, resultadoDoEnvio } from "@/lib/reenvioPlacar";
 import { ArrowLeft, Plus, Trash2, Pencil } from "lucide-react";
 import { useActivityLog } from "@/hooks/useActivityLog";
 import { ACTIVITY_OPTIONS, COUNTRIES } from "@/lib/cadastroCliente";
+
+const toForm = (c: any) => ({
+  empresa: c.empresa || "", nome: c.nome || "", email: c.email || "",
+  telefone: c.telefone || "", activity: c.activity || "",
+  language: c.language || "English (US)", is_active: c.is_active ?? true,
+  disable_ordering: c.disable_ordering ?? false, discount: c.discount ?? 0,
+  minimum_order_value: c.minimum_order_value?.toString() || "",
+  admin_comments: c.admin_comments || "", tabela_preco_id: c.tabela_preco_id || "",
+  tax_customer_group_id: c.tax_customer_group_id || "",
+  representante_id: c.representante_id || "", parent_customer_id: c.parent_customer_id || "",
+  can_confirm_order: c.can_confirm_order ?? false, can_view_full_history: c.can_view_full_history ?? false,
+  endereco: c.endereco || "", endereco2: c.endereco2 || "", cidade: c.cidade || "",
+  estado: c.estado || "", pais: c.pais || "United States", cep: c.cep || "",
+  website: c.website || "", company_number: c.company_number || "",
+  customer_reference_code: c.customer_reference_code || "",
+  billing_same_as_contact: c.billing_same_as_contact ?? true,
+});
 
 const CustomerEdit = () => {
   const { id } = useParams<{ id: string }>();
@@ -36,6 +56,8 @@ const CustomerEdit = () => {
   // Ver `src/lib/gravarComToken.ts`. `useRef` porque precisa valer ja na proxima
   // linha do mesmo handler, e um re-render nao pode ressuscitar token velho.
   const revRef = useRef<number | null>(null);
+  // Formulario e linha bruta carregados: o Save manda so a diferenca, condicionada a linha.
+  const carregadoRef = useRef<{ form: ReturnType<typeof toForm>; row: any } | null>(null);
   // Gravacao cujo desfecho ficou DESCONHECIDO: a resposta se perdeu e o commit
   // pode ou nao ter acontecido. Trava o proximo save.
   const estadoIncertoRef = useRef(false);
@@ -96,6 +118,8 @@ const CustomerEdit = () => {
     website: "", company_number: "", customer_reference_code: "",
     billing_same_as_contact: true,
   });
+  const formRef = useRef(form);
+  formRef.current = form;
 
   useEffect(() => { loadData(); }, [id]);
 
@@ -146,22 +170,9 @@ const CustomerEdit = () => {
       // A incerteza morre com a ficha a que pertencia: trocar de cliente sem
       // remontar nao pode herdar a trava do anterior.
       estadoIncertoRef.current = false;
-      setForm({
-        empresa: c.empresa || "", nome: c.nome || "", email: c.email || "",
-        telefone: c.telefone || "", activity: c.activity || "",
-        language: c.language || "English (US)", is_active: c.is_active ?? true,
-        disable_ordering: c.disable_ordering ?? false, discount: c.discount ?? 0,
-        minimum_order_value: c.minimum_order_value?.toString() || "",
-        admin_comments: c.admin_comments || "", tabela_preco_id: c.tabela_preco_id || "",
-        tax_customer_group_id: c.tax_customer_group_id || "",
-        representante_id: c.representante_id || "", parent_customer_id: c.parent_customer_id || "",
-        can_confirm_order: (c as any).can_confirm_order ?? false, can_view_full_history: (c as any).can_view_full_history ?? false,
-        endereco: c.endereco || "", endereco2: c.endereco2 || "", cidade: c.cidade || "",
-        estado: c.estado || "", pais: c.pais || "United States", cep: c.cep || "",
-        website: c.website || "", company_number: c.company_number || "",
-        customer_reference_code: c.customer_reference_code || "",
-        billing_same_as_contact: c.billing_same_as_contact ?? true,
-      });
+      const carregado = toForm(c);
+      carregadoRef.current = { form: carregado, row: c };
+      setForm(carregado);
 
       // Load privacy groups
       const { data: cpg, error: errCpg } = await supabase.from("cliente_privacy_groups").select("privacy_group_id").eq("cliente_id", id!);
@@ -229,8 +240,11 @@ const CustomerEdit = () => {
   //
   // Isto e APARENCIA, nao seguranca: quem impede a escrita e o RLS. Esconder o
   // botao evita o trabalho jogado fora, nao substitui a policy.
-  const { hasPermission } = useAuth();
+  const { hasPermission, role } = useAuth();
   const podeEditar = hasPermission("edit_customers");
+  // Aprovar ficha com login grava em `user_roles`, que a RLS reserva ao admin.
+  // Barrar ANTES: senao a ficha vira "ativo" e o cliente fica sem acesso e sem e-mail.
+  const aprovacaoSoAdmin = role !== "admin" && !!cliente?.user_id;
 
   const handleSave = async (goBack = false) => {
     // A gravacao anterior ficou sem resposta: nao da para tentar de novo as cegas.
@@ -242,8 +256,6 @@ const CustomerEdit = () => {
     }
 
     setSaving(true);
-
-    let userId = cliente?.user_id;
 
     // New customer: create auth user first, then insert cliente
     if (!cliente?.id) {
@@ -267,10 +279,10 @@ const CustomerEdit = () => {
         return;
       }
 
-      userId = fnData.user_id;
+      const userId = fnData.user_id;
 
       // Trigger no longer creates clientes — insert directly
-      const payload = buildPayload(userId);
+      const payload = { ...buildPayload(form), user_id: userId };
       const { data: newCliente, error: insertError } = await supabase
         .from("clientes")
         .insert({ ...payload, status: "ativo", is_active: true })
@@ -317,10 +329,16 @@ const CustomerEdit = () => {
     }
 
     // Existing customer: update
-    // `as any`: `buildPayload` monta `status` como `string`, e o type gerado espera
-    // o enum ("ativo" | "inativo" | "pendente"). O valor vem de um <Select> com
-    // essas opções — é o TYPE que é mais estreito que o formulário.
-    const payload = buildPayload(userId!) as any;
+    // So o que mudou na TELA. company-member, portal, register-customer e send-email
+    // gravam nesta ficha sem subir `admin_rev`: reenviar tudo reativava funcionario
+    // removido e desfazia o vinculo de login. `user_id` nunca vai no update.
+    const carregado = carregadoRef.current!;
+    // `as any`: `buildPayload` monta `status` como `string`, e o type gerado espera o enum.
+    const payload = soAlterados(buildPayload(form), buildPayload(carregado.form)) as any;
+    // `status` e `is_active` andam juntos, e so quando "Is active" mudou.
+    if ("status" in payload || "is_active" in payload) {
+      Object.assign(payload, { status: form.is_active ? "ativo" : "inativo", is_active: form.is_active });
+    }
 
     // BLOQUEIO OTIMISTA — mesmo defeito medido na tela de produto, mesma solucao.
     //
@@ -341,7 +359,12 @@ const CustomerEdit = () => {
       toast.error("Nothing was saved: this customer's version is unknown. Reload the page and try again.");
       return;
     }
-    const r = await gravarComToken(supabase, "clientes", cliente.id, payload, revRef.current);
+    const chaves = Object.keys(payload);
+    const cond = await condicaoDoCarregado(supabase, "clientes", cliente.id, carregado.row, chaves);
+    if (cond.tipo === "erro") { toast.error("Nothing was saved: " + cond.mensagem); setSaving(false); return; }
+    const r = cond.tipo === "mudou"
+      ? { tipo: "conflito" as const, porFiltroExtra: true }
+      : await gravarComToken(supabase, "clientes", cliente.id, payload, revRef.current, chaves.length ? cond.filtro : undefined);
     if (r.tipo === "recusado") {
       // O PostgREST respondeu com `code`: a transacao abortou, nada foi escrito e o
       // token continua valendo. Corrigir o campo e salvar de novo funciona.
@@ -355,6 +378,14 @@ const CustomerEdit = () => {
       setSaving(false);
       return;
     }
+    if (r.tipo === "conflito" && r.porFiltroExtra) {
+      // O token vale: um campo enviado mudou por fora. Rele a ficha sem apagar o digitado.
+      const porFora = await releFicha(carregado.form);
+      setSaving(false);
+      toast.error(porFora?.length ? avisoDeMudanca(porFora)
+        : "Nothing was saved: the customer changed while saving, or you have no permission. Check and save again.");
+      return;
+    }
     if (r.tipo === "conflito") {
       // Zero linhas tem duas causas: token velho, ou o cliente foi APAGADO. Recusa
       // ANTES das tres listas — sao elas que destroem.
@@ -363,6 +394,8 @@ const CustomerEdit = () => {
       return;
     }
     revRef.current = r.rev;
+    // Base e tela seguem o banco; se a releitura falhar, vale o que acabou de ser gravado.
+    if (!(await releFicha(form))) carregadoRef.current = { form, row: { ...carregado.row, ...payload } };
 
     try {
       await syncPrivacyGroups(cliente.id);
@@ -382,7 +415,30 @@ const CustomerEdit = () => {
     if (goBack) navigate("/admin/customers");
   };
 
-  const buildPayload = (userId: string) => ({
+  // Rele a ficha (sem mexer no token nem nas listas). `enviado` e a tela de referencia:
+  // o que difere dela foi digitado e fica. Devolve o digitado que tambem mudou no banco.
+  const releFicha = async (enviado: ReturnType<typeof toForm>): Promise<[string, unknown][] | null> => {
+    const { data, error } = await supabase.from("clientes").select("*").eq("id", cliente.id).maybeSingle();
+    if (error || !data) return null;
+    const fresh = toForm(data);
+    const porFora = mudadosPorFora(formRef.current, enviado, fresh)
+      .map((k): [string, unknown] => [k.replace(/_/g, " "), fresh[k]]);
+    carregadoRef.current = { form: fresh, row: data };
+    setCliente(data);
+    setForm((cur) => keepUnsaved(cur, enviado, fresh));
+    return porFora;
+  };
+
+  // Aprovar/Rejeitar gravam direto: a base da tela acompanha, senao o proximo Save
+  // acusaria mudanca de fora.
+  const aplicaStatus = (status: string, is_active: boolean) => {
+    setCliente({ ...cliente, status, is_active });
+    const c = carregadoRef.current;
+    if (c) carregadoRef.current = { form: { ...c.form, is_active }, row: { ...c.row, status, is_active } };
+    setForm((f) => ({ ...f, is_active }));
+  };
+
+  const buildPayload = (form: ReturnType<typeof toForm>) => ({
     empresa: form.empresa || "",
     nome: form.nome || "",
     email: form.email || "",
@@ -427,7 +483,6 @@ const CustomerEdit = () => {
     company_number: form.company_number || null,
     customer_reference_code: form.customer_reference_code || null,
     billing_same_as_contact: form.billing_same_as_contact,
-    user_id: userId,
   });
 
   // As tres listas abaixo eram "apaga tudo e reinsere", com os SEIS erros
@@ -796,12 +851,14 @@ const CustomerEdit = () => {
                     <TableCell><Input defaultValue={addr.cep} /></TableCell>
                     <TableCell><Checkbox defaultChecked={addr.principal} /></TableCell>
                     <TableCell>
-                      <Button variant="ghost" size="icon" className="text-destructive" onClick={async () => {
-                        await supabase.from("enderecos").delete().eq("id", addr.id);
+                      {podeEditar && <Button variant="ghost" size="icon" className="text-destructive" title="Delete address" onClick={async () => {
+                        const { data, error } = await supabase.from("enderecos").delete().eq("id", addr.id).select("id");
+                        if (error) { toast.error("Could not delete the address: " + error.message); return; }
+                        if (nadaFoiEscrito(data, error)) { toast.error("Nothing was deleted — you do not have permission, or the address no longer exists."); return; }
                         setEnderecos(prev => prev.filter(a => a.id !== addr.id));
                       }}>
                         <Trash2 className="h-4 w-4" />
-                      </Button>
+                      </Button>}
                     </TableCell>
                   </TableRow>
                 ))}
@@ -1111,8 +1168,10 @@ const CustomerEdit = () => {
                               ? `\n\n⚠ This ALSO deletes ${nPedidos} order${nPedidos > 1 ? "s" : ""} placed by this employee, and every item in them. This cannot be undone.`
                               : "";
                             if (!confirm(`Permanently delete ${ct.email}?\nThis removes the employee AND the login — the email can be registered again from scratch.${avisoPedidos}`)) return;
-                            const { error: rowErr } = await supabase.from("clientes").delete().eq("id", ct.id);
-                            if (rowErr) { toast.error(`Could not delete the employee record: ${rowErr.message}`); return; }
+                            // `.single()`: zero linhas (RLS ou ja apagado) vira erro PGRST116,
+                            // em vez de seguir para apagar o login e dizer "deleted".
+                            const { error: rowErr } = await supabase.from("clientes").delete().eq("id", ct.id).select("id").single();
+                            if (rowErr) { toast.error(`Could not delete the employee record: ${rowErr.code === "PGRST116" ? "nothing was deleted (no permission, or it no longer exists)" : rowErr.message}`); return; }
                             if (ct.user_id) {
                               const { data, error: delErr } = await supabase.functions.invoke("admin-create-user", {
                                 body: { action: "delete_user", user_id: ct.user_id },
@@ -1241,13 +1300,20 @@ const CustomerEdit = () => {
                 navega e continua visivel para quem so consulta. */}
             {podeEditar && cliente?.status === "pendente" && (
               <>
-                <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700 text-white" onClick={async () => {
+                {aprovacaoSoAdmin && (
+                  <span className="self-center text-xs text-amber-700 dark:text-amber-400">
+                    Only an admin can approve this customer (it grants the login access role).
+                  </span>
+                )}
+                <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700 text-white" disabled={aprovacaoSoAdmin} onClick={async () => {
                   // Checa o erro ANTES de seguir: sem isso, uma aprovação barrada
                   // ainda dava papel de cliente, marcava "aprovado" na tela e
                   // DISPARAVA o e-mail de boas-vindas — o cliente recebia o aviso
                   // e continuava sem conseguir entrar.
-                  const { error: apErr } = await supabase.from("clientes").update({ status: "ativo", is_active: true } as any).eq("id", cliente.id);
+                  const { data: aprovou, error: apErr } = await supabase.from("clientes").update({ status: "ativo", is_active: true } as any).eq("id", cliente.id).eq("status", "pendente").select("id");
                   if (apErr) { toast.error("Could not approve: " + apErr.message); return; }
+                  // Zero linhas nao e erro: tela velha, ficha apagada ou sem permissao. Nada sai.
+                  if (!aprovou?.length) { toast.error("Nothing was saved: this customer was already processed or removed, or you do not have permission. Reload the page."); return; }
                   // Ensure user can log in to portal — add cliente role if not already set
                   if (cliente.user_id) {
                     // Mesmo caso: a ficha vira "ativo", mas sem o papel o cliente
@@ -1259,11 +1325,11 @@ const CustomerEdit = () => {
                     );
                     if (papelErr) {
                       toast.error(`Approved, but the access role failed — the customer still cannot log in: ${papelErr.message}`);
-                      setCliente({ ...cliente, status: "ativo", is_active: true });
+                      aplicaStatus("ativo", true);
                       return;
                     }
                   }
-                  setCliente({ ...cliente, status: "ativo", is_active: true });
+                  aplicaStatus("ativo", true);
                   toast.success("Customer approved!");
                   log("updated", "customer", cliente.id, cliente.empresa || cliente.nome, { action: "approved" });
                   // Se as notificações de email estiverem DESLIGADAS, o envio volta
@@ -1285,6 +1351,8 @@ const CustomerEdit = () => {
                       if (!r.ok) toast.error(`Approval email — ${r.motivo}`);
                       return;
                     }
+                    // `force` so vale para admin: oferecer a outro papel seria promessa falsa.
+                    if (role !== "admin") { toast.error(`Approval email NOT sent — ${data.reason ?? "skipped"}`); return; }
                     {
                       const sendAnyway = confirm(
                         "Email notifications are currently DISABLED (Settings → Notifications), so the approval email was NOT sent.\n\n" +
@@ -1317,9 +1385,10 @@ const CustomerEdit = () => {
                   if (!confirm("Reject this customer? They will receive a rejection email.")) return;
                   // Idem aprovação: sem checar, o e-mail de recusa saía mesmo com a
                   // gravação falhando — cliente recebia a recusa e continuava pendente.
-                  const { error: rjErr } = await supabase.from("clientes").update({ status: "rejeitado", is_active: false } as any).eq("id", cliente.id);
+                  const { data: rejeitou, error: rjErr } = await supabase.from("clientes").update({ status: "rejeitado", is_active: false } as any).eq("id", cliente.id).eq("status", "pendente").select("id");
                   if (rjErr) { toast.error("Could not reject: " + rjErr.message); return; }
-                  setCliente({ ...cliente, status: "rejeitado", is_active: false });
+                  if (!rejeitou?.length) { toast.error("Nothing was saved: this customer was already processed or removed, or you do not have permission. Reload the page."); return; }
+                  aplicaStatus("rejeitado", false);
                   toast.info("Customer rejected");
                   supabase.functions.invoke("send-email", {
                     body: {

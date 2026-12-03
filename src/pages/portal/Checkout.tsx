@@ -37,6 +37,9 @@ import { getProductPrice } from "@/lib/pricing";
 import { COMPANY_ADDRESS_ID, mesmoEndereco, montarOpcoesDeEndereco } from "@/lib/enderecoEntrega";
 import { lerContaDaEmpresa } from "@/lib/contaDaEmpresa";
 import { opcoesDisponiveis } from "@/lib/opcoesDisponiveis";
+import { gravarNumeroNaRua, ruaComNumero } from "@/lib/ruaComNumero";
+import { itensEmOrdemDeTrava } from "@/lib/itensEmOrdemDeTrava";
+import { motivoDaEdge } from "@/lib/reenvioPlacar";
 
 // Dynamically load Stripe.js from CDN
 function loadStripeScript(): Promise<void> {
@@ -233,15 +236,17 @@ const Checkout = () => {
           setLoadError("We could not load your company account details. Please contact support.");
           return;
         }
-        setEnderecos(ends ?? []);
+        // Linha antiga com `numero` separado: ja aparece (e compara) com ele na rua.
+        const linhas = (ends ?? []).map((e: any) => ({ ...e, logradouro: ruaComNumero(e.logradouro, e.numero) }));
+        setEnderecos(linhas);
         const acct: any = (parentAcct as any).data;
         // Opcao da conta so com os 4 campos (rua/cidade/estado/CEP). Default:
         // principal → conta → primeira linha. Regras e rotulos em `enderecoEntrega.ts`.
-        const { defaultId, contaEndereco } = montarOpcoesDeEndereco(ends ?? [], acct);
+        const { defaultId, contaEndereco } = montarOpcoesDeEndereco(linhas, acct);
         setCompanyAddress(contaEndereco);
         setEnderecoId(defaultId);
         setSelectedEndereco(
-          defaultId === COMPANY_ADDRESS_ID ? contaEndereco : ends?.find((e: any) => e.id === defaultId) ?? null,
+          defaultId === COMPANY_ADDRESS_ID ? contaEndereco : linhas.find((e: any) => e.id === defaultId) ?? null,
         );
       }
 
@@ -420,13 +425,27 @@ const Checkout = () => {
   // Resolve o endereço escolhido pra um id REAL de `enderecos` na hora de finalizar:
   // opção "empresa" reusa (ou cria uma vez) a linha correspondente.
   const resolveEnderecoEntregaId = async (): Promise<{ ok: boolean; id: string | null }> => {
+    // Linha antiga com `numero` separado: grava na rua antes de o pedido apontar
+    // para ela (PDF e e-mail so leem a rua).
+    const usarLinha = async (linha: any) => {
+      const r = await gravarNumeroNaRua(supabase, linha, enderecos);
+      if (r.ok === false) {
+        toast.error("Could not update the delivery address: " + r.mensagem + ". Please pick or add another address.");
+        return { ok: false, id: null };
+      }
+      setEnderecos(prev => prev.some(e => e.id === r.linha.id)
+        ? prev.map(e => e.id === r.linha.id ? r.linha : e)
+        : [...prev, r.linha]);
+      if (r.linha.id !== linha.id) { setEnderecoId(r.linha.id); setSelectedEndereco(r.linha); }
+      return { ok: true, id: r.linha.id };
+    };
     if (enderecoId === "__new__") {
       toast.error("Save the new address first (or pick another one).");
       return { ok: false, id: null };
     }
     if (enderecoId === "__company__" && companyAddress) {
       const existing = enderecos.find(e => mesmoEndereco(e, companyAddress));
-      if (existing) return { ok: true, id: existing.id };
+      if (existing) return usarLinha(existing);
       // `companyAddress` so existe com os 4 campos (`enderecoEntrega.ts`), entao
       // o INSERT satisfaz os NOT NULL de `enderecos` sem placeholder.
       const { data: created, error: addrErr } = await supabase.from("enderecos").insert({
@@ -450,6 +469,9 @@ const Checkout = () => {
       setEnderecos(prev => [...prev, created as any]);
       return { ok: true, id: (created as any).id };
     }
+    // So casa com linha real: "", "__new__" e "__company__" seguem para a guarda.
+    const escolhida = enderecos.find(e => e.id === enderecoId);
+    if (escolhida) return usarLinha(escolhida);
     // Endereco de entrega e OBRIGATORIO. `pedidos.endereco_entrega_id` e nullable
     // e nada mais barrava: ficha parcial + `enderecos` vazia fechava pedido sem
     // destino, com "Order submitted!". Nao ha marcador de "retirada" em
@@ -545,10 +567,12 @@ const Checkout = () => {
         const stripe = (window as any).Stripe(stripePublishableKey);
         stripeRef.current = stripe;
         const elements = stripe.elements();
+        // O iframe do Stripe nao herda CSS: a cor do texto vem do tema em uso.
+        const corTexto = getComputedStyle(cardMountRef.current ?? document.body).color;
         const card = elements.create("card", {
           style: {
             base: {
-              color: "#ffffff",
+              color: corTexto,
               fontFamily: "inherit",
               fontSize: "14px",
               "::placeholder": { color: "#6b7280" },
@@ -968,7 +992,7 @@ const Checkout = () => {
 
     // `as any`: `variante_id` entrou em 20260802130000 e os types gerados do
     // Supabase ainda não foram regerados contra o schema novo.
-    const { error: itensError } = await supabase.from("pedido_itens").insert(itens as any);
+    const { error: itensError } = await supabase.from("pedido_itens").insert(itensEmOrdemDeTrava(itens, pedido.created_at) as any);
 
     if (itensError) {
       // A reserva atômica (trigger) pode rejeitar em corrida pelo último item.
@@ -1072,13 +1096,28 @@ const Checkout = () => {
       });
 
       if (piError || !piData?.client_secret) {
-        const msg = piData?.error || piError?.message || "Failed to create payment intent";
+        // Em status fora de 2xx o motivo so existe no corpo da resposta.
+        const msg = await motivoDaEdge(piData, piError, "Failed to create payment intent");
         toast.error("Payment error: " + msg);
         // Mark order as failed — leave it in DB so admin can see
         await desfazerPedido(pedido.id);
         setLoading(false);
         return;
       }
+
+      // Cobranca que pode ter passado (ou ainda passar): o pedido FICA, o carrinho
+      // sai e o cliente e avisado para nao pagar de novo.
+      const pagamentoIncerto = () => {
+        toast.error(
+          `We could not confirm your payment. Do NOT pay again. ` +
+          `Save this reference and contact us: ${piData.payment_intent_id}`,
+          { duration: Infinity },
+        );
+        orderPlacedRef.current = true;
+        clearCart();
+        navigate("/portal/pedidos");
+        setLoading(false);
+      };
 
       // Confirm card payment on client
       const { paymentIntent, error: confirmError } = await stripeRef.current.confirmCardPayment(
@@ -1087,11 +1126,23 @@ const Checkout = () => {
       );
 
       if (confirmError) {
+        // O SERVIDOR confere na Stripe, cancela a intencao e solta o
+        // `payment_intent_id`; sem isso o desfazer e recusado (ROLLBACK_PAID).
+        // So depois disso da para afirmar que o pagamento falhou.
+        const { error: abErr } = await supabase.functions.invoke("stripe-checkout", {
+          body: { action: "abandon_payment_intent", pedido_id: pedido.id },
+        });
+        if (abErr) {
+          console.error("[checkout] abandon_payment_intent falhou", pedido.id, abErr);
+          return pagamentoIncerto();
+        }
         toast.error("Payment failed: " + confirmError.message);
         await desfazerPedido(pedido.id);
         setLoading(false);
         return;
       }
+
+      if (paymentIntent?.status === "processing") return pagamentoIncerto();
 
       if (paymentIntent?.status === "succeeded") {
         // QUEM CARIMBA `is_paid` E O SERVIDOR, NAO O NAVEGADOR.
@@ -1115,7 +1166,8 @@ const Checkout = () => {
           "stripe-checkout",
           { body: { action: "confirm_payment", payment_intent_id: paymentIntent.id } },
         );
-        if (confError || confData?.status !== "succeeded") {
+        const falhou = confError || confData?.status !== "succeeded";
+        if (falhou) {
           // NAO desfaz o pedido: o dinheiro entrou. Desfazer aqui deixaria o
           // cliente cobrado e sem pedido — o pior desfecho possivel. O pedido fica
           // de pe, e o admin reconcilia pelo `payment_intent_id`, que o cliente ve
@@ -1123,6 +1175,7 @@ const Checkout = () => {
           toast.error(
             `Your card was charged, but we could not confirm the payment on the order. ` +
             `Do NOT pay again. Save this reference and contact us: ${paymentIntent.id}`,
+            { duration: Infinity },
           );
           console.error("[checkout] confirm_payment falhou", pedido.id, paymentIntent.id, confError ?? confData);
         }
@@ -1141,7 +1194,7 @@ const Checkout = () => {
         ]);
         orderPlacedRef.current = true;
         clearCart();
-        toast.success(`Order #${pedido.numero} placed and payment confirmed!`);
+        if (!falhou) toast.success(`Order #${pedido.numero} placed and payment confirmed!`);
         navigate("/portal/pedidos");
         setLoading(false);
         return;
@@ -1293,7 +1346,7 @@ const Checkout = () => {
                     name="payment"
                     value={p.id}
                     checked={paymentId === p.id}
-                    onChange={() => setPaymentId(p.id)}
+                    onChange={() => { setPaymentId(p.id); setPayByCard(false); }}
                     className="mt-1"
                   />
                   <div>
@@ -1334,7 +1387,7 @@ const Checkout = () => {
                 {/* Stripe mounts its card iframe here */}
                 <div
                   ref={cardMountRef}
-                  className="rounded border border-input bg-background px-3 py-3 min-h-[42px]"
+                  className="rounded border border-input bg-background text-foreground px-3 py-3 min-h-[42px]"
                 />
                 {!stripeReady && !stripeError && (
                   <p className="text-xs text-muted-foreground mt-2">Loading card form...</p>
@@ -1350,8 +1403,8 @@ const Checkout = () => {
                 <input
                   type="radio"
                   name="payment"
-                  checked={!payByCard}
-                  onChange={() => setPayByCard(false)}
+                  checked={!payByCard && !paymentId}
+                  onChange={() => { setPayByCard(false); setPaymentId(""); }}
                   className="mt-1"
                 />
                 <div>

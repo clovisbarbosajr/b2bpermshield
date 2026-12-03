@@ -563,7 +563,7 @@ export default function Notificacoes() {
     // Mesmo defeito que `sendEventTest` ja corrigiu acima: sem o `error`, uma
     // falha de leitura virava "No orders found" e mandava o admin criar pedido.
     const { data: pedido, error: pedErr } = await sb.from('pedidos').select('*, pedido_itens(*)')
-      .order('created_at', { ascending: false }).limit(1).maybeSingle();
+      .order('created_at', { ascending: false }).order('created_at', { referencedTable: 'pedido_itens' }).limit(1).maybeSingle();
     if (pedErr) { toast.error(`Could not load an order to preview: ${pedErr.message}`); setEmailOrderPreviewing(false); return; }
     if (!pedido) { toast.error('No orders found to preview. Place a test order first.'); setEmailOrderPreviewing(false); return; }
     const { data: cliente } = await sb.from('clientes').select('*').eq('id', pedido.cliente_id).maybeSingle();

@@ -30,6 +30,20 @@ Deno.serve(async (req) => {
 
     const db = createClient(supabaseUrl, serviceKey);
 
+    // `send-email` responde HTTP 200 tambem quando NAO envia (`skipped`): so
+    // `success: true` quer dizer que o link saiu.
+    const mandarLinkDeSenha = async (destino: string, redirectTo: unknown) => {
+      try {
+        const r = await fetch(`${supabaseUrl}/functions/v1/send-email`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Authorization": `Bearer ${serviceKey}`, "apikey": serviceKey },
+          body: JSON.stringify({ type: "password_reset", email: destino, redirectTo: redirectTo || "" }),
+        });
+        const d = await r.json();
+        return r.ok && d?.success === true;
+      } catch { return false; }
+    };
+
     const body = await req.json();
     const action = body.action || "create";
 
@@ -207,17 +221,12 @@ Deno.serve(async (req) => {
           can_confirm_order: canConfirm, can_view_full_history: canHistory,
         }).eq("id", sameCompany.id);
         if (reErr) return json({ error: reErr.message });
-        try {
-          await fetch(`${supabaseUrl}/functions/v1/send-email`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "Authorization": `Bearer ${serviceKey}`, "apikey": serviceKey },
-            body: JSON.stringify({ type: "password_reset", email: emailLc, redirectTo: body.redirectTo || "" }),
-          });
-        } catch { /* reenvio falhou; membro reativado mesmo assim */ }
+        // Reenvio falhou ou foi recusado: membro reativado mesmo assim.
+        const reMail = await mandarLinkDeSenha(emailLc, body.redirectTo);
         return json({
           success: true, reactivated: true,
           member: { id: sameCompany.id, nome: nome || sameCompany.nome, email: emailLc, can_confirm_order: canConfirm, can_view_full_history: canHistory, ativo: true },
-          mailOk: true,
+          mailOk: reMail,
         });
       }
       const { data: elsewhere } = await db.from("clientes")
@@ -250,15 +259,7 @@ Deno.serve(async (req) => {
         }).select("id, nome, email, can_confirm_order, can_view_full_history").single();
         if (adoptErr) return json({ error: adoptErr.message }, 400);
         await db.from("user_roles").upsert({ user_id: orphanUserId, role: "cliente" }, { onConflict: "user_id" });
-        let adoptMail = true;
-        try {
-          const r = await fetch(`${supabaseUrl}/functions/v1/send-email`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "Authorization": `Bearer ${serviceKey}`, "apikey": serviceKey },
-            body: JSON.stringify({ type: "password_reset", email: emailLc, redirectTo: body.redirectTo || "" }),
-          });
-          adoptMail = r.ok;
-        } catch { adoptMail = false; }
+        const adoptMail = await mandarLinkDeSenha(emailLc, body.redirectTo);
         return json({
           success: true, adopted: true,
           member: { id: adopted.id, nome: adopted.nome, email: adopted.email, can_confirm_order: adopted.can_confirm_order, can_view_full_history: adopted.can_view_full_history, ativo: true },
@@ -286,15 +287,7 @@ Deno.serve(async (req) => {
     await db.from("user_roles").upsert({ user_id: newUser.user.id, role: "cliente" }, { onConflict: "user_id" });
 
     // Email de setup de senha (Resend + Office365 fallback). Não bloqueia a criação.
-    let mailOk = true;
-    try {
-      const r = await fetch(`${supabaseUrl}/functions/v1/send-email`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${serviceKey}`, "apikey": serviceKey },
-        body: JSON.stringify({ type: "password_reset", email: email.trim().toLowerCase(), redirectTo: body.redirectTo || "" }),
-      });
-      mailOk = r.ok;
-    } catch { mailOk = false; }
+    const mailOk = await mandarLinkDeSenha(email.trim().toLowerCase(), body.redirectTo);
 
     return json({
       success: true,

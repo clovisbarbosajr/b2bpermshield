@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { toast } from "sonner";
+import { ruaComNumero } from "@/lib/ruaComNumero";
 import { Plus, MapPin, Trash2 } from "lucide-react";
 
 // Endereco pertence a conta da EMPRESA: sub-login LE e GRAVA sob o id do PAI.
@@ -30,7 +31,9 @@ export async function adicionarEndereco(
   novo: { logradouro: string; numero: string; complemento: string; bairro: string; cidade: string; estado: string; cep: string },
 ) {
   if (enderecoIncompleto(novo)) return { ok: false as const, motivo: "incompleto" as const };
-  const { error } = await db.from("enderecos").insert({ ...novo, cliente_id: enderecoOwnerId(cliente) });
+  const { error } = await db.from("enderecos").insert({
+    ...novo, logradouro: ruaComNumero(novo.logradouro, novo.numero), numero: null, cliente_id: enderecoOwnerId(cliente),
+  });
   if (error) return { ok: false as const, motivo: "erro" as const, mensagem: error.message };
   return { ok: true as const };
 }
@@ -256,7 +259,7 @@ const Conta = () => {
                     <div className="flex gap-2">
                       <MapPin className="mt-0.5 h-4 w-4 text-muted-foreground" />
                       <div className="text-sm">
-                        <p>{e.logradouro}, {e.numero}{e.complemento ? ` - ${e.complemento}` : ""}</p>
+                        <p>{ruaComNumero(e.logradouro, e.numero)}{e.complemento ? ` - ${e.complemento}` : ""}</p>
                         <p className="text-muted-foreground">{e.bairro ? `${e.bairro} - ` : ""}{e.cidade}/{e.estado} - ZIP {e.cep}</p>
                       </div>
                     </div>

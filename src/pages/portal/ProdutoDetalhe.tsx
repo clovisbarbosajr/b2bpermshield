@@ -4,7 +4,6 @@ import { supabase } from "@/integrations/supabase/client";
 import { statusKey, normalizeStatus } from "@/lib/stock";
 import PortalLayout from "@/components/layouts/PortalLayout";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { ChevronRight, Plus } from "lucide-react";
@@ -15,6 +14,7 @@ import { getProductPrice } from "@/lib/pricing";
 import { sanitizeHtml } from "@/lib/sanitizeHtml";
 import { formatOpcao } from "@/lib/variants";
 import { ancestorChain } from "@/lib/categoryTree";
+import QtyInput from "./QtyInput";
 
 type Produto = {
   id: string; nome: string; descricao: string | null; preco: number; sku: string;
@@ -409,12 +409,11 @@ const ProdutoDetalhe = () => {
             <div className="mt-6">
               <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">Quantity</p>
               <div className="flex items-center gap-3">
-                <Input
-                  type="number"
+                <QtyInput
                   min={produto.quantidade_minima}
                   max={isPreOrder ? undefined : effectiveDisponivel}
                   value={quantidade}
-                  onChange={(e) => setQuantidade(Math.max(produto.quantidade_minima, parseInt(e.target.value) || 1))}
+                  onCommit={setQuantidade}
                   className="w-24 h-10"
                   disabled={!effectiveCanBuy}
                 />

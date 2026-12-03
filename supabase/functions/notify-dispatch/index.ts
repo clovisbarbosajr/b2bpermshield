@@ -32,12 +32,15 @@ Deno.serve(async (req) => {
   // arbitrario) continua exigindo admin.
   let isStaff = viaCron;
   let callerUserId: string | null = null;
+  let callerEmail = "";
+  let userClient: any = null; // JWT do chamador: leituras sob RLS
   if (!viaCron) {
     const authHeader = req.headers.get("Authorization") ?? "";
-    const userClient = createClient(SUPABASE_URL, ANON_KEY, { global: { headers: { Authorization: authHeader } } });
+    userClient = createClient(SUPABASE_URL, ANON_KEY, { global: { headers: { Authorization: authHeader } } });
     const { data: { user } } = await userClient.auth.getUser();
     if (!user) return json({ error: "Authentication required" }, 401);
     callerUserId = user.id;
+    callerEmail = (user.email ?? "").trim().toLowerCase();
     // Ler o `error`: `supabase-js` devolve {data:null,error}, nao levanta. Sem
     // isto, uma leitura falhada rebaixava um ADMIN a cliente comum em silencio e
     // ele tomava "Not authorized for this event" / "Missing 'vars.order_id'" —
@@ -114,6 +117,8 @@ Deno.serve(async (req) => {
     // (as outras chamadas — account_approved, order_status, testes — vêm de telas
     // de admin).
     const EVENTOS_DO_CLIENTE = new Set(["new_order"]);
+    let pedidoDoCliente = ""; // pedido que um nao-equipe esta avisando
+    let pedidoLido: any = null;
     if (!isStaff && !viaCron) {
       if (!EVENTOS_DO_CLIENTE.has(String(event))) {
         return json({ error: "Not authorized for this event" }, 403);
@@ -122,11 +127,9 @@ Deno.serve(async (req) => {
       // vontade inventando número; com isto, cada alerta corresponde a um pedido
       // real no banco.
       //
-      // Fail-open de propósito quando NÃO dá pra resolver a ficha do chamador:
-      // parte da base é migrada e nem toda ficha está ligada a um login. Bloquear
-      // aí faria o admin PARAR de receber aviso de pedido novo — pior que o spam
-      // que estamos evitando. Se a ficha resolve e o pedido é de OUTRO cliente, aí
-      // sim recusa.
+      // E o chamador precisa conseguir LER o pedido com o proprio JWT (RLS). Falha
+      // fechado: o fail-open antigo, para login sem ficha, deixava qualquer conta
+      // recem-criada disparar SMS ao admin citando pedido alheio.
       const ref = String((vars as any)?.order_id ?? "").trim();
       if (!ref) return json({ error: "Missing 'vars.order_id'" }, 400);
       const numero = /^\d+$/.test(ref) ? Number(ref) : null;
@@ -144,7 +147,7 @@ Deno.serve(async (req) => {
       //
       // `count: "exact"` e recusa em >1: mesmo tratamento que `_shared/dispatch.ts`
       // e `send-email/index.ts` ja davam. Este era o unico dos tres que faltava.
-      const q = db.from("pedidos").select("id, cliente_id", { count: "exact" });
+      const q = db.from("pedidos").select("id, cliente_id, numero, total, created_at", { count: "exact" });
       const { data: peds, error: pedErr, count } = numero !== null
         ? await q.eq("numero", numero)
         : await q.eq("id", ref);
@@ -160,49 +163,68 @@ Deno.serve(async (req) => {
       }
       const ped = peds[0];
 
-      if (callerUserId) {
-        // Fail-open DELIBERADO (ver acima) — mas o erro precisa deixar rastro:
-        // sem isto, uma leitura falhada some e a checagem de dono desaparece
-        // sem ninguem saber que ela deixou de rodar.
-        const { data: minhaFicha, error: fichaErr } = await db.from("clientes")
-          .select("id").eq("user_id", callerUserId).maybeSingle();
-        if (fichaErr) console.error("notify-dispatch: falha ao ler a ficha do chamador (checagem de dono nao rodou):", fichaErr.message);
-        if (minhaFicha && ped.cliente_id && minhaFicha.id !== ped.cliente_id) {
-          return json({ error: "Order does not belong to caller" }, 403);
-        }
-      }
+      const { data: visivel, error: visivelErr } = await userClient.from("pedidos").select("id").eq("id", ped.id);
+      if (visivelErr) return json({ error: "Could not verify the order: " + visivelErr.message }, 500);
+      if (!visivel?.length) return json({ error: "Order does not belong to caller" }, 403);
+      pedidoDoCliente = String(ped.id);
+      pedidoLido = ped;
     }
-    // SEGURANÇA: chamador não-admin NÃO escolhe o destino. Ignora o `customer`
-    // do body e usa o cliente do próprio usuário logado (evita SMS/email pra
-    // número/endereço arbitrário = fraude de toll). Admin/cron mantêm o controle.
+    // SEGURANÇA: chamador não-equipe NÃO escolhe destino nem texto. A ficha e
+    // editavel pelo proprio cliente: so vale o e-mail dela quando e o do login, e
+    // telefone/whatsapp nunca (evita SMS pra numero de terceiro = fraude de toll).
+    // As `vars` saem do pedido gravado. Equipe/cron mantêm o controle.
     let safeCustomer = customer;
+    let safeVars = vars;
     if (!isStaff && !viaCron) {
       safeCustomer = undefined;
       if (callerUserId) {
         const { data: ownCli } = await db.from("clientes")
-          .select("email, telefone").eq("user_id", callerUserId).maybeSingle();
-        if (ownCli) safeCustomer = { email: ownCli.email, phone: ownCli.telefone, whatsapp: ownCli.telefone };
+          .select("email").eq("user_id", callerUserId).maybeSingle();
+        if (callerEmail && String(ownCli?.email ?? "").trim().toLowerCase() === callerEmail) {
+          safeCustomer = { email: callerEmail };
+        }
       }
+      const { data: comprador, error: compradorErr } = await db.from("clientes")
+        .select("nome, empresa").eq("id", pedidoLido.cliente_id).maybeSingle();
+      if (compradorErr) console.error("notify-dispatch: falha ao ler o cliente do pedido:", compradorErr.message);
+      const curto = (v: unknown) => String(v ?? "").slice(0, 60);
+      safeVars = {
+        order_id: pedidoLido.id, order_numero: pedidoLido.numero, total: pedidoLido.total,
+        date: new Date(pedidoLido.created_at).toLocaleDateString("en-US", { timeZone: "America/New_York" }),
+        customer_name: curto(comprador?.nome || comprador?.empresa), customer_company: curto(comprador?.empresa),
+        customer_email: callerEmail, items: "",
+      };
     }
     // `somente_admin` so restringe (tira o cliente da lista). Nao ha caminho em
     // que aceitar isto faca sair MAIS mensagem, entao nao precisa de checagem de
     // papel — diferente de tudo o mais neste arquivo.
     //
-    // JA `vars` e texto livre do chamador, e o `logRow` do dispatch grava
-    // `payload = vars`. Como o cadastro e ABERTO, uma conta qualquer podia
-    // POSTar `new_order` com `order_numero` inventado e `origem:"b2bwave"`, e
-    // plantar em `notification_log` a linha que faz o sync CALAR o aviso de um
-    // pedido de verdade. Envenenar o dedupe pela porta da frente.
-    //
-    // Basta impedir a forja de `origem`: o dedupe do sync exige as DUAS marcas
-    // (`origem = "b2bwave"` E o numero). Sem conseguir plantar `origem`, a linha
-    // do atacante nunca casa, por mais numero que ele invente.
-    //
-    // `order_numero` fica como esta de proposito — os modelos de mensagem o
-    // usam, e para o cliente ele ja vem do pedido dele na tela.
-    if (!isStaff && !viaCron) delete (vars as any).origem;
-    const r = await dispatchEvent(db, event, vars, safeCustomer,
+    // `vars` de quem nao e equipe ja foi trocado por `safeVars` acima: sem texto
+    // livre no SMS e sem forjar no `payload` do log a marca `origem` que cala o
+    // dedupe do sync.
+
+    // UM aviso por pedido para quem nao e equipe, com reserva atomica
+    // (`reservar_envio`). RPC ainda nao publicada = como antes; outro erro NAO envia.
+    let reserva: number | undefined;
+    if (pedidoDoCliente) {
+      const { data, error } = await db.rpc("reservar_envio",
+        { _chave: "evento:new_order:" + pedidoDoCliente, _max: 1, _segundos: 365 * 24 * 60 * 60 });
+      const semRpc = error?.code === "PGRST202" || error?.code === "42883";
+      if (semRpc) console.warn("notify-dispatch: reservar_envio ainda nao existe no banco — sem reserva atomica");
+      else if (error || !data) {
+        const motivo = error ? "checagem de duplicidade falhou: " + error.message : "new_order already notified for this order";
+        if (error) console.error("notify-dispatch:", motivo);
+        await db.from("notification_log").insert({
+          event, channel: "-", recipient: "-", status: "failed", error: "NAO ENVIADO — " + motivo, payload: { bloqueado: true },
+        });
+        return json({ ok: true, sent: 0, results: [], problems: [motivo] });
+      } else reserva = data as number;
+    }
+
+    const r = await dispatchEvent(db, event, safeVars, safeCustomer,
       { somenteAdmin: body?.somente_admin === true });
+    // Nada saiu (teto, canal desligado, provedor): o aviso pode ser tentado de novo.
+    if (reserva !== undefined && r.sent === 0) await db.from("envio_reserva").delete().eq("id", reserva);
     return json(r);
   } catch (e) {
     console.error("notify-dispatch error:", e);

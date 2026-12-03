@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { fetchAllRows } from "@/lib/fetchAllRows";
 import { paraInstanteLocal } from "@/lib/dataLocal";
+import { categoryPath, descendantIds } from "@/lib/categoryTree";
 import { toast } from "sonner";
 import AdminLayout from "@/components/layouts/AdminLayout";
 import { Button } from "@/components/ui/button";
@@ -31,6 +32,7 @@ interface OrderItem {
 interface Category {
   id: string;
   nome: string;
+  parent_id: string | null;
 }
 
 const PAGE_SIZE = 25;
@@ -55,7 +57,7 @@ const InventoryControl = () => {
       const [prod, its, cat] = await Promise.all([
         fetchAllRows<Product>((f, t) => supabase.from("produtos").select("id, sku, nome, custo, estoque_total, estoque_reservado, categoria_id, updated_at").order("id", { ascending: true }).range(f, t) as any),
         fetchAllRows<OrderItem>((f, t) => supabase.from("pedido_itens").select("id, produto_id, quantidade, subtotal, pedidos(status)").order("id", { ascending: true }).range(f, t) as any),
-        fetchAllRows<Category>((f, t) => supabase.from("categorias").select("id, nome").order("nome").order("id", { ascending: true }).range(f, t) as any),
+        fetchAllRows<Category>((f, t) => supabase.from("categorias").select("id, nome, parent_id").order("nome").order("id", { ascending: true }).range(f, t) as any),
       ]);
       setProducts(prod);
       setOrderItems(its);
@@ -84,9 +86,18 @@ const InventoryControl = () => {
     return map;
   }, [orderItems]);
 
+  // Nomes se repetem entre ramos: o rotulo leva o caminho.
+  const categoryOptions = useMemo(
+    () => categories.map((c) => ({ id: c.id, label: categoryPath(categories, c.id) }))
+      .sort((a, b) => a.label.localeCompare(b.label)),
+    [categories],
+  );
+
   const filteredProducts = useMemo(() => {
+    // A categoria escolhida inclui as subcategorias, como em Produtos e Pedidos.
+    const alvo = appliedFilters.category === "all" ? null : new Set(descendantIds(categories, appliedFilters.category));
     return products.filter((p) => {
-      if (appliedFilters.category !== "all" && p.categoria_id !== appliedFilters.category) return false;
+      if (alvo && !alvo.has(p.categoria_id ?? "")) return false;
       if (appliedFilters.name && !p.nome.toLowerCase().includes(appliedFilters.name.toLowerCase())) return false;
       if (appliedFilters.code && !(p.sku ?? "").toLowerCase().includes(appliedFilters.code.toLowerCase())) return false;
       if (appliedFilters.lastModified) {
@@ -102,7 +113,7 @@ const InventoryControl = () => {
       }
       return true;
     });
-  }, [products, appliedFilters]);
+  }, [products, categories, appliedFilters]);
 
   const totalPages = Math.ceil(filteredProducts.length / PAGE_SIZE);
   const paginatedProducts = filteredProducts.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
@@ -154,8 +165,8 @@ const InventoryControl = () => {
             <SelectTrigger><SelectValue placeholder="Choose category" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All Categories</SelectItem>
-              {categories.map((c) => (
-                <SelectItem key={c.id} value={c.id}>{c.nome}</SelectItem>
+              {categoryOptions.map((c) => (
+                <SelectItem key={c.id} value={c.id}>{c.label}</SelectItem>
               ))}
             </SelectContent>
           </Select>

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useParams, useNavigate, useSearchParams, Link } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { classificaReenvio, montaMensagem, textoDoLog, adminResolve, motivoHttp } from "@/lib/reenvioPlacar";
@@ -16,11 +16,18 @@ import { useActivityLog } from "@/hooks/useActivityLog";
 import { useAuth } from "@/contexts/AuthContext";
 import { categoryPath } from "@/lib/categoryTree";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { getProductPrice } from "@/lib/pricing";
+import { getProductPrice, getProductPrices } from "@/lib/pricing";
+import { keepUnsaved, parsePrice, repriceDraft } from "@/lib/orderDetailDraft";
+import { avisoDeMudanca, condicaoDoCarregado, mudadosPorFora, soAlterados } from "@/lib/gravaSoAlterado";
+import { itensEmOrdemDeTrava } from "@/lib/itensEmOrdemDeTrava";
+import { liberaCobrancaCancelada } from "@/lib/liberaCobrancaCancelada";
+import { nadaFoiEscrito } from "@/lib/linhaAfetada";
 import { valorOr } from "@/lib/postgrestOr";
 import { fetchAllRows } from "@/lib/fetchAllRows";
 import { toast } from "sonner";
 import { ORDER_STATUSES, statusLabel, canonicalStatus } from "@/lib/orderStatuses";
+
+const NOTHING_CHANGED = "nothing was changed (no permission, or the item no longer exists).";
 
 // Os 7 status do B2BWave (fonte única em lib/orderStatuses).
 const statusOptions = ORDER_STATUSES;
@@ -30,12 +37,60 @@ const statusOptions = ORDER_STATUSES;
 // que são exatamente os que os gatilhos comparam.
 const isClosedStatus = (s?: string | null) => ["complete", "cancelled"].includes(canonicalStatus(s));
 
+const toForm = (data: any) => ({
+  status: canonicalStatus(data.status) as string,
+  po_number: (data.po_number || "") as string,
+  delivery_date: (data.delivery_date ? data.delivery_date.split("T")[0] : "") as string,
+  delivery_mode: (data.delivery_mode || "") as string,
+  tracking_number: (data.tracking_number || "") as string,
+  admin_notes: (data.admin_notes || "") as string,
+  observacoes: (data.observacoes || "") as string,
+  shipping_option_id: (data.shipping_option_id || "") as string,
+  payment_option_id: (data.payment_option_id || "") as string,
+  shipping_costs: data.shipping_costs ? String(data.shipping_costs) : "",
+  is_paid: (data.is_paid ?? false) as boolean,
+});
+
+// O formulario no formato das colunas. `status` fica fora: quem grava e o dropdown.
+// `tudo` falso (warehouse): so as colunas de logistica.
+const toColumns = (f: ReturnType<typeof toForm>, tudo: boolean): Record<string, unknown> => {
+  const opcao = (v: string) => (v && v !== "__none__" ? v : null);
+  const logistics = {
+    po_number: f.po_number || null,
+    delivery_date: f.delivery_date || null,
+    tracking_number: f.tracking_number || null,
+    admin_notes: f.admin_notes || null,
+    observacoes: f.observacoes || null,
+  };
+  return !tudo ? logistics : {
+    ...logistics,
+    delivery_mode: f.delivery_mode || null,
+    shipping_option_id: opcao(f.shipping_option_id),
+    payment_option_id: opcao(f.payment_option_id),
+    shipping_costs: Number.isFinite(parseFloat(f.shipping_costs)) ? parseFloat(f.shipping_costs) : null,
+    is_paid: f.is_paid,
+  };
+};
+
+const FIELD_LABEL: Record<string, string> = {
+  po_number: "Purchase order", delivery_date: "Delivery date", delivery_mode: "Delivery mode",
+  tracking_number: "Tracking #", admin_notes: "Admin notes", observacoes: "Comments",
+  shipping_option_id: "Shipping option", payment_option_id: "Payment option",
+  shipping_costs: "Shipping costs", is_paid: "Is paid",
+};
+
 const OrderDetail = () => {
   const { id } = useParams<{ id: string }>();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { log } = useActivityLog();
-  const { role } = useAuth();
+  const { role, hasPermission } = useAuth();
+  // So aparencia (a fronteira e o banco). `edit_orders` libera o pedido todo;
+  // quem so tem `change_order_status` (warehouse) muda status e as colunas de logistica, a mesma
+  // lista de `fn_trava_pedido_warehouse` (20261202120000).
+  const podeEditar = hasPermission("edit_orders");
+  const podeStatus = hasPermission("change_order_status");
+  const podeSalvar = podeEditar || podeStatus;
   // O `send-email` so aceita `force` e destinatario de terceiro vindo de admin.
   const ehAdmin = role === "admin";
   const [order, setOrder] = useState<any>(null);
@@ -72,6 +127,13 @@ const OrderDetail = () => {
     shipping_costs: "",
     is_paid: false,
   });
+  // O que o banco mostrava na ultima leitura/gravacao: separa campo digitado de campo intocado.
+  // `row` e a linha bruta: e contra ela que o Save condiciona cada coluna enviada.
+  const savedForm = useRef<{ id: string; form: typeof form; row: any } | null>(null);
+  const formRef = useRef(form);
+  formRef.current = form;
+  const [priceTry, setPriceTry] = useState(0);
+  const [priceFailed, setPriceFailed] = useState(false);
   const [addProductOpen, setAddProductOpen] = useState(false);
   const [productSearch, setProductSearch] = useState("");
   const [products, setProducts] = useState<any[]>([]);
@@ -175,19 +237,20 @@ const OrderDetail = () => {
     setOrder(data);
     setCliente(data.clientes);
     setRep(data.clientes?.representantes);
-    setForm({
-      status: canonicalStatus(data.status),
-      po_number: data.po_number || "",
-      delivery_date: data.delivery_date ? data.delivery_date.split("T")[0] : "",
-      delivery_mode: data.delivery_mode || "",
-      tracking_number: data.tracking_number || "",
-      admin_notes: data.admin_notes || "",
-      observacoes: data.observacoes || "",
-      shipping_option_id: data.shipping_option_id || "",
-      payment_option_id: data.payment_option_id || "",
-      shipping_costs: data.shipping_costs ? String(data.shipping_costs) : "",
-      is_paid: data.is_paid ?? false,
-    });
+    const fresh = toForm(data);
+    // Recarregar o MESMO pedido (item adicionado/removido, preco alterado) nao
+    // pode apagar o que foi digitado e ainda nao salvo.
+    const prev = savedForm.current;
+    savedForm.current = { id: data.id, form: fresh, row: data };
+    setForm((cur) => (prev?.id === data.id ? keepUnsaved(cur, prev.form, fresh) : fresh));
+    // Digitado por cima de valor que mudou por fora: avisa, senao o proximo Save troca calado.
+    const porFora = prev?.id === data.id
+      ? mudadosPorFora(formRef.current, prev.form, fresh).filter((k) => k !== "status") : [];
+    if (porFora.length) {
+      const nome = (k: string, v: unknown) => k === "is_paid" ? (v ? "Yes" : "No")
+        : [...shippingOptions, ...paymentOptions].find((o) => o.id === v)?.nome ?? v;
+      toast.error(avisoDeMudanca(porFora.map((k): [string, unknown] => [FIELD_LABEL[k], nome(k, fresh[k])])));
+    }
 
     // CHECA O ERRO: sem isto, uma leitura recusada (RLS/rede) virava pedido "sem
     // itens" na tela E e-mail de confirmacao VAZIO no Resend. Falha nao apaga a
@@ -201,6 +264,7 @@ const OrderDetail = () => {
       setItems(orderItems ?? []);
     }
     setLoading(false);
+    return porFora;
   };
 
   const handleStatusChange = async (newStatus: string) => {
@@ -209,14 +273,18 @@ const OrderDetail = () => {
     // Sem checar o erro, um UPDATE recusado (RLS/rede) ainda mostrava "Status
     // updated" e MANDAVA o email ao cliente ("seu pedido foi enviado") com o
     // pedido parado no status antigo. Agora falha reverte a tela e não notifica.
-    const { error: stErr } = await supabase.from("pedidos").update({ status: newStatus as any }).eq("id", order.id);
-    if (stErr) {
-      setForm(f => ({ ...f, status: order.status }));
-      toast.error("Failed to update status: " + stErr.message);
+    // `.select("id")`: sob RLS a recusa nao traz `error`, so zero linhas.
+    const { data: changed, error: stErr } = await supabase.from("pedidos").update({ status: newStatus as any }).eq("id", order.id).select("id");
+    if (stErr || nadaFoiEscrito(changed, stErr)) {
+      setForm(f => ({ ...f, status: canonicalStatus(order.status) }));
+      toast.error("Failed to update status: " + (stErr?.message ?? NOTHING_CHANGED));
+      loadOrder();
       return;
     }
     setOrder({ ...order, status: newStatus });
+    if (savedForm.current) savedForm.current.form = { ...savedForm.current.form, status: newStatus };
     toast.success("Status updated");
+    void liberaCobrancaCancelada(order.id, newStatus);
     log("updated", "order", order.id, `Order #${order.numero || order.id}`, { status: newStatus });
     // Email do cliente (send-email, tem sessão do admin). O SMS/notify-dispatch
     // do order_status agora sai por TRIGGER no banco (trg_order_status_notify) —
@@ -366,47 +434,53 @@ const OrderDetail = () => {
   };
 
   const handleSave = async (goBack = false) => {
-    if (!order) return;
+    const base = savedForm.current;
+    if (!order || !podeSalvar || !base) return;
+    // So o que o operador mudou: reenviar o formulario inteiro desfazia `is_paid`, a nota
+    // de conciliacao do Stripe, rastreio etc. gravados por fora com a aba aberta.
+    const update = soAlterados(toColumns(form, podeEditar), toColumns(base.form, podeEditar));
+    const chaves = Object.keys(update);
+    if (!chaves.length) {
+      toast.success("No changes to save");
+      if (goBack) navigate("/admin/orders");
+      return;
+    }
     setSaving(true);
-    const update: any = {
-      po_number: form.po_number || null,
-      delivery_date: form.delivery_date || null,
-      delivery_mode: form.delivery_mode || null,
-      tracking_number: form.tracking_number || null,
-      admin_notes: form.admin_notes || null,
-      observacoes: form.observacoes || null,
-      shipping_option_id: form.shipping_option_id && form.shipping_option_id !== '__none__' ? form.shipping_option_id : null,
-      payment_option_id: form.payment_option_id && form.payment_option_id !== '__none__' ? form.payment_option_id : null,
-      shipping_costs: Number.isFinite(parseFloat(form.shipping_costs)) ? parseFloat(form.shipping_costs) : null,
-      is_paid: form.is_paid,
+    const recusado = async () => {
+      const porFora = await loadOrder();
+      setSaving(false);
+      if (!porFora?.length) toast.error("Error saving: " + NOTHING_CHANGED + " If the order just changed, save again.");
     };
+    const cond = await condicaoDoCarregado(supabase, "pedidos", order.id, base.row, chaves);
+    if (cond.tipo === "erro") { setSaving(false); toast.error("Error saving: " + cond.mensagem); return; }
+    if (cond.tipo === "mudou") return recusado();
     // Mudanças que INTERESSAM ao cliente/admin (tracking, envio, data de entrega)
     // precisam notificar ao SALVAR — antes só o dropdown de status notificava, e
     // adicionar rastreio e salvar não avisava ninguém.
-    // Normaliza data (input = "YYYY-MM-DD"; banco pode vir "...T00:00:00") antes de
-    // comparar — senão o notifiable dava true a cada Save e spamava email/SMS.
-    const dOnly = (v: any) => (v ? String(v).split("T")[0] : "");
-    const notifiable =
-      (update.tracking_number || "") !== (((order as any).tracking_number) || "") ||
-      dOnly(update.delivery_date) !== dOnly((order as any).delivery_date) ||
-      (update.delivery_mode || "") !== (((order as any).delivery_mode) || "");
+    const notifiable = ["tracking_number", "delivery_date", "delivery_mode"].some((k) => k in update);
 
-    // `.select().single()` porque o total NAO e nosso: `fn_pedido_total_appside`
+    // Le a linha de volta porque o total NAO e nosso: `fn_pedido_total_appside`
     // (BEFORE UPDATE) recalcula desconto/imposto/frete/total — e reescreve
     // `shipping_costs` a partir da opcao de envio quando a opcao muda. Mesclar
     // `update` na memoria mostrava frete novo com total velho, e o frete digitado
-    // "sumia" no proximo reload. Le-se de volta o que o banco decidiu.
-    // Bonus: um UPDATE recusado pela RLS (0 linhas) agora vira erro, em vez de
-    // "Order saved" por cima de nada.
-    const { data: saved, error } = await supabase.from("pedidos").update(update).eq("id", order.id).select().single();
+    // "sumia" no proximo reload.
+    // Zero linhas: a coluna mudou por fora (ou a RLS recusou) e nada foi gravado.
+    const { data: saved, error } = await cond.filtro(
+      supabase.from("pedidos").update(update as any).eq("id", order.id),
+    ).select().maybeSingle();
+    if (error) { setSaving(false); toast.error("Error saving: " + error.message); return; }
+    if (!saved) return recusado();
     setSaving(false);
-    if (error || !saved) { toast.error("Error saving" + (error ? ": " + error.message : "")); return; }
     toast.success("Order saved");
     log("updated", "order", order.id, `Order #${order.numero || order.id}`);
     // Espalha sobre `order` (e nao substitui): `saved` traz so as colunas de
     // `pedidos`, e o `order` do loadOrder carrega junto o join `clientes(...)`.
     setOrder({ ...order, ...(saved as any) });
-    setForm((f) => ({ ...f, shipping_costs: (saved as any).shipping_costs ? String((saved as any).shipping_costs) : "" }));
+    const row = { ...base.row, ...(saved as any) };
+    const fresh = toForm(row);
+    // Tela e base seguem a linha gravada; o que foi digitado DURANTE o save fica.
+    savedForm.current = { id: order.id, form: fresh, row };
+    setForm((cur) => keepUnsaved(cur, form, fresh));
 
     if (notifiable) {
       const updated: any = saved;
@@ -484,8 +558,9 @@ const OrderDetail = () => {
     // Apagar item de pedido fechado tambem nao devolve estoque (mesmo gatilho), e
     // some com a linha de um pedido ja faturado/cancelado.
     if (!(await canEditItemsNow())) return;
-    const { error } = await supabase.from("pedido_itens").delete().eq("id", itemId);
-    if (error) { toast.error("Error removing item"); return; }
+    // `.select`: um DELETE barrado pela RLS volta sem erro e com 0 linhas.
+    const { data: gone, error } = await supabase.from("pedido_itens").delete().eq("id", itemId).select("id");
+    if (error || !gone?.length) { toast.error("Error removing item: " + (error?.message ?? NOTHING_CHANGED)); loadOrder(); return; }
     // Triggers recomputam subtotal/total e devolvem a reserva de estoque; recarrega.
     toast.success("Item removed");
     loadOrder();
@@ -501,12 +576,13 @@ const OrderDetail = () => {
     if (!order) return;
     const item = items.find((i) => i.id === itemId);
     if (!item) return;
-    const preco = Math.max(0, parseFloat(String(priceRaw)) || 0);
+    const preco = parsePrice(priceRaw);
+    if (preco === null) { toast.error("Enter a valid price (type 0 for free). The price was not changed."); loadOrder(); return; }
     const subtotal = preco * Number(item.quantidade || 0);
     if (preco === Number(item.preco_unitario) && subtotal === Number(item.subtotal)) return; // sem mudança
-    const { error } = await supabase.from("pedido_itens")
-      .update({ preco_unitario: preco, subtotal } as any).eq("id", itemId);
-    if (error) { toast.error("Error saving price: " + error.message); loadOrder(); return; }
+    const { data: changed, error } = await supabase.from("pedido_itens")
+      .update({ preco_unitario: preco, subtotal } as any).eq("id", itemId).select("id");
+    if (error || !changed?.length) { toast.error("Error saving price: " + (error?.message ?? NOTHING_CHANGED)); loadOrder(); return; }
     // Não precisa atualizar pedidos.subtotal manualmente — o trigger faz isso.
     toast.success("Price updated");
     loadOrder();
@@ -516,11 +592,30 @@ const OrderDetail = () => {
   // fire-and-forget: sem await e sem checar erro, a tela mostrava o valor novo e o
   // banco ficava com o antigo. Um helper único faz o mesmo que o saveItemPrice.
   const patchItem = async (itemId: string, patch: Record<string, any>, what: string) => {
-    const { error } = await supabase.from("pedido_itens").update(patch as any).eq("id", itemId);
-    if (error) { toast.error(`Error saving ${what}: ${error.message}`); loadOrder(); }
+    const { data: changed, error } = await supabase.from("pedido_itens").update(patch as any).eq("id", itemId).select("id");
+    if (error || !changed?.length) { toast.error(`Error saving ${what}: ${error?.message ?? NOTHING_CHANGED}`); loadOrder(); }
   };
 
   // ===== Criação de pedido pelo admin (isNew) — itens ficam em rascunho na memória =====
+  // Cada linha do rascunho guarda de QUEM e o preco (`priced_for`). Trocou o
+  // cliente (ou a cotacao falhou ao adicionar): recota pela mesma cascata de preco.
+  const unpriced: string = !isNew || !selectedClienteId ? ""
+    : items.filter((i) => i.priced_for !== selectedClienteId).map((i) => i.produto_id).join(",");
+  useEffect(() => {
+    setPriceFailed(false);
+    if (!unpriced) return;
+    let stale = false;
+    getProductPrices({ productIds: unpriced.split(","), customerId: selectedClienteId })
+      .then((prices) => { if (!stale) setItems((prev) => repriceDraft(prev, prices, selectedClienteId)); })
+      .catch((e) => {
+        if (stale) return;
+        setPriceFailed(true);
+        toast.error("Could not load this customer's prices: " + (e?.message ?? e));
+      });
+    return () => { stale = true; };
+  }, [unpriced, selectedClienteId, priceTry]);
+  const draftNotReady = !!unpriced || items.some((i) => !(i.quantidade >= 1));
+
   const handleAddProductDraft = async (product: any) => {
     if (!selectedClienteId) { toast.error("Select a customer first"); return; }
     // Mesma guarda do pedido existente — este caminho alimenta a tela de CRIAR
@@ -535,9 +630,10 @@ const OrderDetail = () => {
       return;
     }
     let price = Number(product.preco) || 0;
+    let pricedFor: string | undefined;
     try {
       const r = await getProductPrice({ productId: product.id, customerId: selectedClienteId, quantity: 1 });
-      if (r?.price != null) price = r.price; // preço da tabela do cliente
+      if (r?.price != null) { price = r.price; pricedFor = selectedClienteId; } // preço da tabela do cliente
     } catch { /* mantém preço base */ }
     setItems((prev) => {
       const ex = prev.find((i) => i.produto_id === product.id);
@@ -549,7 +645,7 @@ const OrderDetail = () => {
       return [...prev, {
         id: `draft-${product.id}-${prev.length}`, produto_id: product.id,
         nome_produto: product.nome, sku: product.sku,
-        preco_unitario: price, quantidade: 1, subtotal: price,
+        preco_unitario: price, quantidade: 1, subtotal: price, priced_for: pricedFor,
       }];
     });
     setAddProductOpen(false); setProductSearch(""); setProducts([]);
@@ -557,7 +653,8 @@ const OrderDetail = () => {
   };
 
   const handleSetDraftQty = (produtoId: string, qty: number) => {
-    const q = Math.max(1, qty || 1);
+    // Campo vazio fica vazio (0) enquanto se digita; "Create Order" espera um valor.
+    const q = Math.max(0, qty || 0);
     setItems((prev) => prev.map((i) => i.produto_id === produtoId
       ? { ...i, quantidade: q, subtotal: q * i.preco_unitario } : i));
   };
@@ -569,6 +666,7 @@ const OrderDetail = () => {
   const handleCreateOrder = async () => {
     if (!selectedClienteId) { toast.error("Select a customer"); return; }
     if (items.length === 0) { toast.error("Add at least one product"); return; }
+    if (draftNotReady) { toast.error("Check the quantities and wait for the customer's prices."); return; }
     setSaving(true);
     const subtotal = items.reduce((s, i) => s + i.preco_unitario * i.quantidade, 0);
     const quantidade = items.reduce((s, i) => s + i.quantidade, 0);
@@ -590,7 +688,7 @@ const OrderDetail = () => {
       sku: i.sku, preco_unitario: i.preco_unitario, quantidade: i.quantidade,
       subtotal: i.preco_unitario * i.quantidade,
     }));
-    const { error: itErr } = await supabase.from("pedido_itens").insert(itens);
+    const { error: itErr } = await supabase.from("pedido_itens").insert(itensEmOrdemDeTrava(itens, pedido.created_at) as any);
     setSaving(false);
     if (itErr) {
       // PARA AQUI. Antes so mostrava o toast e SEGUIA: o pedido ficava VAZIO e
@@ -726,7 +824,7 @@ const OrderDetail = () => {
       <AdminLayout>
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-lg font-semibold">Create Order</h2>
-          <Button onClick={handleCreateOrder} disabled={saving || !selectedClienteId || items.length === 0} className="gap-1">
+          <Button onClick={handleCreateOrder} disabled={saving || !selectedClienteId || items.length === 0 || draftNotReady} className="gap-1">
             <Save className="h-4 w-4" /> {saving ? "Creating..." : "Create Order"}
           </Button>
         </div>
@@ -746,6 +844,9 @@ const OrderDetail = () => {
             </Select>
             {selectedClienteId && (
               <p className="text-xs text-muted-foreground mt-1">Prices use the customer's price list automatically.</p>
+            )}
+            {priceFailed && (
+              <Button size="sm" variant="outline" className="mt-1" onClick={() => setPriceTry((n) => n + 1)}>Retry prices</Button>
             )}
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -791,7 +892,7 @@ const OrderDetail = () => {
                   <TableCell>{i.nome_produto}</TableCell>
                   <TableCell>{fmt(i.preco_unitario)}</TableCell>
                   <TableCell>
-                    <Input type="number" min={1} value={i.quantidade}
+                    <Input type="number" min={1} value={i.quantidade || ""} aria-label={`Quantity of ${i.nome_produto}`}
                       onChange={(e) => handleSetDraftQty(i.produto_id, parseInt(e.target.value))} className="w-20" />
                   </TableCell>
                   <TableCell>{fmt(i.preco_unitario * i.quantidade)}</TableCell>
@@ -812,7 +913,7 @@ const OrderDetail = () => {
 
         <div className="flex justify-between">
           <Button variant="outline" onClick={() => navigate("/admin/orders")}>Back</Button>
-          <Button onClick={handleCreateOrder} disabled={saving || !selectedClienteId || items.length === 0} className="gap-1">
+          <Button onClick={handleCreateOrder} disabled={saving || !selectedClienteId || items.length === 0 || draftNotReady} className="gap-1">
             <Save className="h-4 w-4" /> {saving ? "Creating..." : "Create Order"}
           </Button>
         </div>
@@ -952,17 +1053,17 @@ const OrderDetail = () => {
                 <tr className="border-b border-border">
                   <td className="px-4 py-2 font-semibold bg-muted/20 w-48">Comments</td>
                   <td className="px-4 py-2">
-                    <Input value={form.observacoes} onChange={e => setForm(f => ({ ...f, observacoes: e.target.value }))} className="h-8" />
+                    <Input disabled={!podeSalvar} value={form.observacoes} onChange={e => setForm(f => ({ ...f, observacoes: e.target.value }))} className="h-8" />
                   </td>
                   <td className="px-4 py-2 font-semibold bg-muted/20 w-48">Purchase order</td>
                   <td className="px-4 py-2">
-                    <Input value={form.po_number} onChange={e => setForm(f => ({ ...f, po_number: e.target.value }))} className="h-8" />
+                    <Input disabled={!podeSalvar} value={form.po_number} onChange={e => setForm(f => ({ ...f, po_number: e.target.value }))} className="h-8" />
                   </td>
                 </tr>
                 <tr className="border-b border-border">
                   <td className="px-4 py-2 font-semibold bg-muted/20">Delivery date</td>
                   <td className="px-4 py-2" colSpan={3}>
-                    <Input type="date" value={form.delivery_date} onChange={e => setForm(f => ({ ...f, delivery_date: e.target.value }))} className="h-8 w-48" />
+                    <Input disabled={!podeSalvar} type="date" value={form.delivery_date} onChange={e => setForm(f => ({ ...f, delivery_date: e.target.value }))} className="h-8 w-48" />
                   </td>
                 </tr>
               </tbody>
@@ -975,7 +1076,7 @@ const OrderDetail = () => {
                   <td className="px-4 py-2 font-semibold bg-muted/20 w-48">Payment option</td>
                   <td className="px-4 py-2">
                     <div className="flex items-center gap-3">
-                      <Select value={form.payment_option_id || "__none__"} onValueChange={v => setForm(f => ({ ...f, payment_option_id: v }))}>
+                      <Select disabled={!podeEditar} value={form.payment_option_id || "__none__"} onValueChange={v => setForm(f => ({ ...f, payment_option_id: v }))}>
                         <SelectTrigger className="h-8 w-48"><SelectValue placeholder="Select..." /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="__none__">None</SelectItem>
@@ -985,7 +1086,7 @@ const OrderDetail = () => {
                         </SelectContent>
                       </Select>
                       <label className="flex items-center gap-1 text-xs cursor-pointer">
-                        <Checkbox
+                        <Checkbox disabled={!podeEditar}
                           checked={form.is_paid}
                           onCheckedChange={(v) => setForm(f => ({ ...f, is_paid: !!v }))}
                         /> Is paid?
@@ -1028,19 +1129,19 @@ const OrderDetail = () => {
               <tr className="border-b border-border">
                 <td className="px-4 py-2 font-semibold bg-muted/20 w-40">Delivery date</td>
                 <td className="px-4 py-2">
-                  <Input type="date" value={form.delivery_date} onChange={e => setForm(f => ({ ...f, delivery_date: e.target.value }))} className="h-8 w-48" />
+                  <Input disabled={!podeSalvar} type="date" value={form.delivery_date} onChange={e => setForm(f => ({ ...f, delivery_date: e.target.value }))} className="h-8 w-48" />
                 </td>
                 <td className="px-4 py-2 font-semibold bg-muted/20 w-48">Comments for customer</td>
                 <td className="px-4 py-2">
-                  <Input value={form.observacoes} onChange={e => setForm(f => ({ ...f, observacoes: e.target.value }))} className="h-8" />
+                  <Input disabled={!podeSalvar} value={form.observacoes} onChange={e => setForm(f => ({ ...f, observacoes: e.target.value }))} className="h-8" />
                 </td>
                 <td className="px-4 py-2 font-semibold bg-muted/20 w-32">Shipping costs</td>
                 <td className="px-4 py-2">
-                  <Input value={form.shipping_costs} onChange={e => setForm(f => ({ ...f, shipping_costs: e.target.value }))} className="h-8 w-24" placeholder="0.0" />
+                  <Input disabled={!podeEditar} value={form.shipping_costs} onChange={e => setForm(f => ({ ...f, shipping_costs: e.target.value }))} className="h-8 w-24" placeholder="0.0" />
                 </td>
                 <td className="px-4 py-2 font-semibold bg-muted/20 w-32">Order status</td>
                 <td className="px-4 py-2">
-                  <Select value={form.status} onValueChange={handleStatusChange}>
+                  <Select disabled={!podeStatus} value={form.status} onValueChange={handleStatusChange}>
                     <SelectTrigger className="h-8 w-44"><SelectValue /></SelectTrigger>
                     <SelectContent>
                       {statusOptions.map(s => (
@@ -1053,7 +1154,7 @@ const OrderDetail = () => {
               <tr className="border-b border-border">
                 <td className="px-4 py-2 font-semibold bg-muted/20">Shipping option</td>
                 <td className="px-4 py-2">
-                  <Select value={form.shipping_option_id || "__none__"} onValueChange={v => setForm(f => ({ ...f, shipping_option_id: v }))}>
+                  <Select disabled={!podeEditar} value={form.shipping_option_id || "__none__"} onValueChange={v => setForm(f => ({ ...f, shipping_option_id: v }))}>
                     <SelectTrigger className="h-8 w-56"><SelectValue placeholder="Select..." /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="__none__">None</SelectItem>
@@ -1065,7 +1166,7 @@ const OrderDetail = () => {
                 </td>
                 <td className="px-4 py-2 font-semibold bg-muted/20">Tracking #</td>
                 <td className="px-4 py-2" colSpan={5}>
-                  <Input value={form.tracking_number} onChange={e => setForm(f => ({ ...f, tracking_number: e.target.value }))} className="h-8 w-56" />
+                  <Input disabled={!podeSalvar} value={form.tracking_number} onChange={e => setForm(f => ({ ...f, tracking_number: e.target.value }))} className="h-8 w-56" />
                 </td>
               </tr>
             </tbody>
@@ -1074,7 +1175,7 @@ const OrderDetail = () => {
           {/* Admin notes */}
           <div className="border-t border-border p-4">
             <Label className="text-sm font-semibold text-primary">Admin notes</Label>
-            <Textarea value={form.admin_notes} onChange={e => setForm(f => ({ ...f, admin_notes: e.target.value }))} placeholder="Not shown to the customer" rows={3} className="mt-1" />
+            <Textarea disabled={!podeSalvar} value={form.admin_notes} onChange={e => setForm(f => ({ ...f, admin_notes: e.target.value }))} placeholder="Not shown to the customer" rows={3} className="mt-1" />
             <p className="text-xs text-muted-foreground mt-1 italic">Not shown to the customer</p>
           </div>
         </div>
@@ -1092,7 +1193,7 @@ const OrderDetail = () => {
                 Order is {statusLabel(order?.status)} — items are locked. Change the status back to edit them.
               </span>
             )}
-            <Button variant="default" size="sm" className="gap-1" disabled={itemsLocked}
+            <Button variant="default" size="sm" className="gap-1" disabled={itemsLocked || !podeEditar}
               onClick={() => setAddProductOpen(true)}>
               <Plus className="h-4 w-4" /> Add product to order
             </Button>
@@ -1124,7 +1225,7 @@ const OrderDetail = () => {
                 <TableCell className="font-medium text-primary">{item.nome_produto}</TableCell>
                 <TableCell className="text-right">
                   <Input
-                    type="number" min={0} step="0.01"
+                    type="number" min={0} step="0.01" disabled={!podeEditar}
                     className="h-8 w-24 ml-auto text-right"
                     value={item.preco_unitario ?? 0}
                     onChange={(e) => {
@@ -1138,7 +1239,7 @@ const OrderDetail = () => {
                 </TableCell>
                 <TableCell className="text-center">{item.quantidade}</TableCell>
                 <TableCell className="text-center">
-                  <Checkbox
+                  <Checkbox disabled={!podeEditar}
                     checked={item.backorder ?? false}
                     onCheckedChange={(v) => {
                       const b = v === true;
@@ -1149,7 +1250,7 @@ const OrderDetail = () => {
                 </TableCell>
                 <TableCell className="text-center">
                   <Input
-                    type="number" min={0} max={item.quantidade}
+                    type="number" min={0} max={item.quantidade} disabled={!podeEditar}
                     className="h-8 w-16 mx-auto text-center"
                     value={item.quantidade_enviada ?? 0}
                     // Grava no BLUR/Enter, como o campo de preço ao lado. Com onChange,
@@ -1168,7 +1269,7 @@ const OrderDetail = () => {
                   />
                 </TableCell>
                 <TableCell>
-                  <Select
+                  <Select disabled={!podeEditar}
                     value={item.status_linha ?? ""}
                     onValueChange={(v) => {
                       setItems((prev) => prev.map((it) => it.id === item.id ? { ...it, status_linha: v } : it));
@@ -1191,7 +1292,7 @@ const OrderDetail = () => {
                       variant="ghost"
                       size="icon"
                       className="h-7 w-7 text-destructive"
-                      disabled={itemsLocked}
+                      disabled={itemsLocked || !podeEditar}
                       onClick={() => handleDeleteItem(item.id, item.subtotal)}
                     >
                       <Trash2 className="h-3 w-3" />
@@ -1281,12 +1382,18 @@ const OrderDetail = () => {
           <Button variant="outline" size="sm" onClick={() => navigate("/admin/orders")}>
             Back
           </Button>
-          <Button variant="default" size="sm" onClick={() => handleSave(true)} disabled={saving}>
-            {saving ? "Saving..." : "Save"}
-          </Button>
-          <Button variant="default" size="sm" className="bg-green-600 hover:bg-green-700" onClick={() => handleSave(false)} disabled={saving}>
-            Save and stay on page
-          </Button>
+          {podeSalvar ? (
+            <>
+              <Button variant="default" size="sm" onClick={() => handleSave(true)} disabled={saving}>
+                {saving ? "Saving..." : "Save"}
+              </Button>
+              <Button variant="default" size="sm" className="bg-green-600 hover:bg-green-700" onClick={() => handleSave(false)} disabled={saving}>
+                Save and stay on page
+              </Button>
+            </>
+          ) : (
+            <span className="self-center text-xs text-muted-foreground">Read-only — you don't have permission to edit orders.</span>
+          )}
         </div>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" className="gap-1" onClick={() => setResendOpen(true)}>

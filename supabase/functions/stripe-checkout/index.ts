@@ -6,6 +6,53 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, stripe-signature",
 };
 
+const centavos = (total: unknown) => Math.round(Number(total) * 100);
+
+const CANCELADOS = ["cancelled", "cancelado"];
+const FECHADOS = [...CANCELADOS, "complete", "concluido"];
+
+// Acrescenta uma nota (uma vez por marca) sem apagar o que o admin escreveu.
+async function anotar(db: any, pedidoId: string, notasAtuais: unknown, marca: string, texto: string) {
+  const notas = String(notasAtuais ?? "");
+  if (notas.includes(marca)) return;
+  const nota = `${marca}: ${texto}`;
+  const { error } = await db.from("pedidos").update({ admin_notes: notas ? `${notas}\n${nota}` : nota }).eq("id", pedidoId);
+  if (error) throw new Error("could not record the note: " + error.message);
+}
+
+// UNICO caminho que carimba `is_paid` (webhook e confirm_payment). So carimba se
+// o que ENTROU na Stripe e exatamente o total ATUAL do pedido, em USD: um item
+// inserido entre criar a intencao e pagar deixava o pedido "pago" por menos.
+// Pedido cancelado tambem nao e marcado: nunca pago E cancelado.
+// Divergiu -> nao marca e deixa nota no pedido para conciliacao manual.
+// Erro de banco LANCA: o webhook responde 500 e a Stripe reenvia.
+async function marcarPago(db: any, pedidoId: string, pi: any): Promise<"pago" | "divergente" | "sem_pedido"> {
+  const ler = async () => {
+    const { data, error } = await db.from("pedidos").select("total, status, is_paid, admin_notes").eq("id", pedidoId).maybeSingle();
+    if (error) throw new Error("could not read the order: " + error.message);
+    return data;
+  };
+  let pedido = await ler();
+  if (!pedido) return "sem_pedido";
+  if (pedido.is_paid) return "pago"; // idempotente — evita re-stamp
+  if (!CANCELADOS.includes(pedido.status) && String(pi.currency).toLowerCase() === "usd" && pi.amount_received === centavos(pedido.total)) {
+    // `.eq("total", ...)`: se o total mudar entre a leitura e a gravacao, zero linhas.
+    const { data, error } = await db.from("pedidos")
+      .update({ is_paid: true, payment_intent_id: pi.id })
+      .eq("id", pedidoId).eq("is_paid", false).eq("total", pedido.total)
+      .neq("status", "cancelled").neq("status", "cancelado").select("id");
+    if (error) throw new Error("could not mark the order as paid: " + error.message);
+    if (data?.length) return "pago";
+    pedido = await ler();
+    if (!pedido) return "sem_pedido";
+    if (pedido.is_paid) return "pago";
+  }
+  console.error(`[stripe-checkout] pedido ${pedidoId}: PI ${pi.id} recebeu ${pi.amount_received} ${pi.currency}, total ${pedido.total}, status ${pedido.status} — NAO marcado como pago`);
+  await anotar(db, pedidoId, pedido.admin_notes, `[Stripe ${pi.id}] MANUAL RECONCILIATION`,
+    `received ${pi.amount_received} cents (${pi.currency}); order total is ${pedido.total} USD, status ${pedido.status}. Not marked as paid.`);
+  return "divergente";
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
@@ -52,17 +99,8 @@ Deno.serve(async (req) => {
         const pedidoId = pi.metadata?.pedido_id;
 
         if (pedidoId) {
-          const { error } = await adminClient
-            .from("pedidos")
-            .update({ is_paid: true, payment_intent_id: pi.id } as any)
-            .eq("id", pedidoId)
-            .eq("is_paid", false);
-
-          if (error) {
-            console.error("[stripe-webhook] DB update error:", error);
-          } else {
-            console.log(`[stripe-webhook] Order ${pedidoId} marked as paid (PI: ${pi.id})`);
-          }
+          const resultado = await marcarPago(adminClient, String(pedidoId), pi);
+          console.log(`[stripe-webhook] Order ${pedidoId}: ${resultado} (PI: ${pi.id})`);
         }
       }
 
@@ -71,14 +109,17 @@ Deno.serve(async (req) => {
         const pedidoId = pi.metadata?.pedido_id;
         const reason = pi.last_payment_error?.message || "Payment failed";
 
+        // NAO cancela: isto e UMA tentativa que falhou, e a mesma intencao ainda
+        // pode ser paga em seguida (cancelar aqui terminava em pago E cancelado).
+        // Quem desfaz o pedido e o checkout, depois de cancelar a intencao.
         if (pedidoId) {
-          await adminClient
-            .from("pedidos")
-            .update({ status: "cancelled", admin_notes: `Payment failed: ${reason}` } as any)
-            .eq("id", pedidoId)
-            .eq("is_paid", false);
-
-          console.log(`[stripe-webhook] Order ${pedidoId} payment failed: ${reason}`);
+          const { data: pedido, error } = await adminClient.from("pedidos")
+            .select("is_paid, admin_notes").eq("id", pedidoId).maybeSingle();
+          if (error) throw new Error("could not read the order: " + error.message);
+          if (pedido && !(pedido as any).is_paid) {
+            await anotar(adminClient, String(pedidoId), (pedido as any).admin_notes, `[Stripe ${pi.id}] Payment attempt failed`, reason);
+          }
+          console.log(`[stripe-webhook] Order ${pedidoId} payment attempt failed: ${reason}`);
         }
       }
 
@@ -142,22 +183,18 @@ Deno.serve(async (req) => {
         .from("user_roles").select("role").eq("user_id", uid).maybeSingle();
       if (papel && ["admin", "manager"].includes(String(papel.role))) return true;
 
-      // Cliente: o pedido tem que ser da ficha dele, ou da conta da EMPRESA
-      // (sub-usuario paga pedido da empresa).
-      const { data: ficha } = await adminClient
-        .from("clientes").select("id, parent_customer_id").eq("user_id", uid).maybeSingle();
-      if (!ficha) return false;
-      const raiz = ficha.parent_customer_id ?? ficha.id;
-
+      // Cliente: so o pedido da PROPRIA ficha, e so com a conta liberada (a dele e
+      // a do titular). Comparar a raiz da empresa deixava funcionario desativado ou
+      // sem historico mexer na cobranca do pai e dos colegas.
       const { data: ped } = await adminClient
         .from("pedidos")
-        .select("cliente_id, clientes:cliente_id ( id, parent_customer_id )")
+        .select("clientes:cliente_id ( user_id )")
         .eq("id", pedidoId).maybeSingle();
-      if (!ped) return false;
+      if ((ped as any)?.clientes?.user_id !== uid) return false;
 
-      const dono: any = (ped as any).clientes ?? {};
-      const raizDoPedido = dono.parent_customer_id ?? ped.cliente_id;
-      return String(raizDoPedido) === String(raiz);
+      // Com o JWT do chamador: a funcao decide por `auth.uid()`. Erro nega.
+      const { data: liberada, error } = await userClient.rpc("cliente_conta_liberada");
+      return !error && liberada === true;
     };
 
     const recusaPosse = () => new Response(
@@ -166,8 +203,49 @@ Deno.serve(async (req) => {
     );
     // ----------------------------------------------------------------------
 
+    // Solta o carimbo SO desta intencao, e so depois de cancelada na Stripe: com
+    // ele no pedido, `pedido_rollback_checkout` recusa (ROLLBACK_PAID) e a
+    // reserva de estoque ficava presa. O navegador nunca limpa este campo.
+    const soltarCarimbo = async (pedidoId: string, intentId: string) => {
+      const { error } = await adminClient.from("pedidos")
+        .update({ payment_intent_id: null } as any)
+        .eq("id", pedidoId).eq("payment_intent_id", intentId);
+      if (error) throw new Error("could not clear payment_intent_id: " + error.message);
+    };
+
+    // Cartao recusado: abandona a cobranca para o checkout poder desfazer o pedido.
+    if (action === "abandon_payment_intent") {
+      const responder = (corpo: Record<string, unknown>, status = 200) => new Response(
+        JSON.stringify(corpo), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      const pedidoId = String(body.pedido_id ?? "");
+      if (!pedidoId) return responder({ error: "pedido_id is required" }, 400);
+      if (!(await donoDoPedido(pedidoId))) return recusaPosse();
+
+      const { data: pedido, error } = await adminClient.from("pedidos")
+        .select("payment_intent_id, is_paid").eq("id", pedidoId).maybeSingle();
+      if (error || !pedido) return responder({ error: "Order not found" }, 404);
+      if ((pedido as any).is_paid) return responder({ error: "Order is already paid" }, 409);
+      // A intencao e a GRAVADA no pedido, nunca uma enviada pelo navegador.
+      const intentId = (pedido as any).payment_intent_id;
+      if (!intentId) return responder({ success: true });
+
+      const pi = await (stripe as any).paymentIntents.retrieve(intentId);
+      // Lista do que PODE ser abandonado: pago, processando, a capturar ou status
+      // desconhecido ficam como estao.
+      const abandonavel = ["requires_payment_method", "requires_confirmation", "requires_action", "canceled"];
+      if (pi.metadata?.pedido_id !== pedidoId || !abandonavel.includes(pi.status)) {
+        return responder({ error: `Payment cannot be abandoned (status: ${pi.status})` }, 409);
+      }
+      // A Stripe tambem recusa cancelar intencao paga: se lancar, o campo fica.
+      if (pi.status !== "canceled") await (stripe as any).paymentIntents.cancel(intentId);
+      await soltarCarimbo(pedidoId, intentId);
+      return responder({ success: true });
+    }
+
     if (action === "create_payment_intent") {
-      const { currency = "usd", pedido_id, metadata = {} } = body;
+      const { pedido_id, metadata = {} } = body;
+      // Moeda e do SERVIDOR: aceitar a do corpo cobrava o mesmo numero em moeda fraca.
+      const currency = "usd";
 
       // SEGURANÇA (7-4 / 2-A): NUNCA confiar no `amount` enviado pelo cliente.
       // O valor a cobrar é lido do próprio pedido no banco (service role).
@@ -185,7 +263,7 @@ Deno.serve(async (req) => {
 
       const { data: pedido, error: pedidoError } = await adminClient
         .from("pedidos")
-        .select("total")
+        .select("total, status, is_paid")
         .eq("id", pedido_id)
         .maybeSingle();
 
@@ -193,6 +271,13 @@ Deno.serve(async (req) => {
         return new Response(
           JSON.stringify({ error: "Order not found" }),
           { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
+
+      if ((pedido as any).is_paid || FECHADOS.includes((pedido as any).status)) {
+        return new Response(
+          JSON.stringify({ error: "This order is closed or already paid. Nothing was charged." }),
+          { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } }
         );
       }
 
@@ -205,7 +290,7 @@ Deno.serve(async (req) => {
       }
 
       const paymentIntent = await (stripe as any).paymentIntents.create({
-        amount: Math.round(serverAmount * 100),
+        amount: centavos(serverAmount),
         currency,
         // `pedido_id` DEPOIS do spread: o metadata vem do cliente e, com ele por
         // último, dava pra sobrescrever o pedido_id — pagava-se um pedido de $10
@@ -230,14 +315,47 @@ Deno.serve(async (req) => {
       // corrida — so pegava se o webhook chegasse antes.
       //
       // Com o carimbo aqui, o guard passa a valer desde o instante em que a
-      // cobranca comeca. Falhar em gravar NAO impede o pagamento: o cliente esta
-      // com o cartao na tela, e recusar aqui seria pior que a corrida.
-      const { error: carimboErr } = await adminClient
+      // cobranca comeca. Por isso falhar em gravar e FATAL: sem o carimbo a
+      // cobranca correria sem rastro no pedido. A intencao e cancelada.
+      const cancelar = async (motivo: string) => {
+        console.error(`[stripe-checkout] pedido ${pedido_id}, PI ${paymentIntent.id}: ${motivo}`);
+        try {
+          await (stripe as any).paymentIntents.cancel(paymentIntent.id);
+          // So depois de a Stripe confirmar o cancelamento o pedido pode ser desfeito.
+          // Filtrado pelo id desta intencao: se ela nao chegou a ser carimbada, nao apaga nada.
+          await soltarCarimbo(String(pedido_id), paymentIntent.id);
+        } catch (e: any) {
+          console.error(`[stripe-checkout] NAO consegui cancelar/liberar a PI ${paymentIntent.id}: ${e?.message}`);
+        }
+        return new Response(
+          JSON.stringify({ error: motivo }),
+          { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      };
+
+      const { data: carimbado, error: carimboErr } = await adminClient
         .from("pedidos")
         .update({ payment_intent_id: paymentIntent.id } as any)
-        .eq("id", pedido_id);
-      if (carimboErr) {
-        console.error(`[stripe-checkout] nao consegui carimbar payment_intent_id no pedido ${pedido_id}: ${carimboErr.message}`);
+        .eq("id", pedido_id)
+        // Nunca por cima de outra cobranca em curso nem de pedido pago: zero
+        // linhas cancela a intencao NOVA e a anterior fica intacta.
+        .is("payment_intent_id", null)
+        .eq("is_paid", false)
+        .eq("status", (pedido as any).status) // cancelado/fechado no meio: zero linhas
+        .select("id");
+      if (carimboErr || !carimbado?.length) {
+        return await cancelar("Could not register the payment on the order. Nothing was charged.");
+      }
+
+      // RELE o total depois do carimbo: item inserido entre a leitura la em cima e
+      // aqui deixaria a cobranca menor que o pedido.
+      const { data: depois, error: depoisErr } = await adminClient
+        .from("pedidos").select("total").eq("id", pedido_id).maybeSingle();
+      if (depoisErr || !depois) {
+        return await cancelar("Could not re-check the order total. Nothing was charged — please contact us.");
+      }
+      if (centavos((depois as any).total) !== centavos(serverAmount)) {
+        return await cancelar("The order total changed during checkout. Nothing was charged — please contact us.");
       }
 
       return new Response(
@@ -255,20 +373,23 @@ Deno.serve(async (req) => {
       const { payment_intent_id } = body;
       const paymentIntent = await (stripe as any).paymentIntents.retrieve(payment_intent_id);
 
+      const pedidoId = paymentIntent.metadata?.pedido_id;
+      // Confere a posse ANTES de responder ou carimbar `is_paid`. Sem isto, quem
+      // tivesse um `payment_intent_id` de outra pessoa marcava o pedido dela como pago.
+      if (pedidoId && !(await donoDoPedido(String(pedidoId)))) {
+        console.error(`[stripe-checkout] confirm_payment negado para o pedido ${pedidoId}`);
+        return recusaPosse();
+      }
+
       if (paymentIntent.status === "succeeded") {
-        const pedidoId = paymentIntent.metadata?.pedido_id;
-        // Confere a posse ANTES de carimbar `is_paid`. Sem isto, quem tivesse um
-        // `payment_intent_id` de outra pessoa marcava o pedido dela como pago.
-        if (pedidoId && !(await donoDoPedido(String(pedidoId)))) {
-          console.error(`[stripe-checkout] confirm_payment negado para o pedido ${pedidoId}`);
-          return recusaPosse();
-        }
         if (pedidoId) {
-          await adminClient
-            .from("pedidos")
-            .update({ is_paid: true, payment_intent_id } as any)
-            .eq("id", pedidoId)
-            .eq("is_paid", false);   // idempotente (igual ao webhook) — evita re-stamp
+          const resultado = await marcarPago(adminClient, String(pedidoId), paymentIntent);
+          if (resultado !== "pago") {
+            return new Response(
+              JSON.stringify({ success: false, status: resultado === "divergente" ? "amount_mismatch" : "order_not_found", pedido_id: pedidoId }),
+              { headers: { ...corsHeaders, "Content-Type": "application/json" } }
+            );
+          }
         }
         return new Response(
           JSON.stringify({ success: true, status: "succeeded", pedido_id: pedidoId }),
@@ -283,7 +404,7 @@ Deno.serve(async (req) => {
     }
 
     return new Response(
-      JSON.stringify({ error: "Unknown action. Use: create_payment_intent, confirm_payment" }),
+      JSON.stringify({ error: "Unknown action. Use: create_payment_intent, confirm_payment, abandon_payment_intent" }),
       { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   } catch (err: any) {

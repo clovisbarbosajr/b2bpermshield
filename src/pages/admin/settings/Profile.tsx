@@ -224,6 +224,7 @@ const SettingsProfile = () => {
         .from("pedidos")
         .select("*, pedido_itens(*), clientes(nome, email, empresa)")
         .eq("id", webhookTestOrder)
+        .order("created_at", { referencedTable: "pedido_itens" })
         .single();
       if (orderErr || !order) {
         setWebhookTestOutput(

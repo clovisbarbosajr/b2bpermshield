@@ -19,6 +19,8 @@ import { categoryTreeOptions } from "@/lib/categoryTree";
 import { fetchAllRows } from "@/lib/fetchAllRows";
 import { gravacaoRecusadaComCerteza } from "@/lib/gravacaoRecusada";
 import { gravarComToken } from "@/lib/gravarComToken";
+import { nadaFoiEscrito } from "@/lib/linhaAfetada";
+import { sincronizaFilhas } from "@/lib/sincronizaFilhas";
 import { travaDeReservadoSeAplica, statusKey } from "@/lib/stock";
 
 // O PostgREST corta em 1000 linhas SEM erro. Este wrapper pagina e devolve o
@@ -77,6 +79,9 @@ const ProductEdit = () => {
   // `estoque_total` como veio do banco. O `form` guarda o EDITADO, entao ele nao
   // serve para saber se o admin mexeu na quantidade.
   const estoqueCarregadoRef = useRef<number>(0);
+  // Cada variante como esta no banco, por id. Copia a parte porque os inputs da
+  // tabela mutam o objeto da variante in-place.
+  const variantesLidasRef = useRef(new Map<string, any>());
   // Gravacao cujo desfecho ficou DESCONHECIDO — a resposta se perdeu e o commit
   // pode ou nao ter acontecido. Trava o proximo save: sem saber se gravou, tentar
   // de novo ou cria produto duplicado ou acusa um colega que nao existe.
@@ -303,6 +308,7 @@ const ProductEdit = () => {
     setCustomerPrices(cp.data ?? []);
     setRelatedProducts(rel.data ?? []);
     setAssignedOptions(opts.data ?? []);
+    variantesLidasRef.current = new Map((vars.data ?? []).map((v: any) => [v.id, { ...v }]));
     setVariants(vars.data ?? []);
     setStatusRules(sr.data ?? []);
     // produto_acesso pode ter privacy_group_id (uuid) OU grupo_nome (nome ou, em
@@ -334,9 +340,10 @@ const ProductEdit = () => {
     if (error) { toast.error("Upload error: " + error.message); setUploading(false); return; }
     const { data: urlData } = supabase.storage.from("product-images").getPublicUrl(path);
     if (target === "main") {
-      setForm({ ...form, imagem_url: urlData.publicUrl });
+      // Forma funcional: o que foi editado DURANTE o upload nao pode ser revertido.
+      setForm(prev => ({ ...prev, imagem_url: urlData.publicUrl }));
     } else {
-      setGalleryImages([...galleryImages, { imagem_url: urlData.publicUrl, ordem: galleryImages.length }]);
+      setGalleryImages(prev => [...prev, { imagem_url: urlData.publicUrl, ordem: prev.length }]);
     }
     setUploading(false);
     toast.success("Image uploaded");
@@ -351,7 +358,7 @@ const ProductEdit = () => {
     const { error } = await supabase.storage.from("product-images").upload(path, file);
     if (error) { toast.error("Upload error: " + error.message); setUploading(false); return; }
     const { data: urlData } = supabase.storage.from("product-images").getPublicUrl(path);
-    setFiles([...files, { titulo: file.name, arquivo_url: urlData.publicUrl }]);
+    setFiles(prev => [...prev, { titulo: file.name, arquivo_url: urlData.publicUrl }]);
     setUploading(false);
     toast.success("File uploaded");
   };
@@ -370,6 +377,10 @@ const ProductEdit = () => {
     const faltando: string[] = [];
     if (customerPrices.some((cp: any) => !String(cp.cliente_id ?? "").trim()))
       faltando.push('Customer prices: pick a customer on every row');
+    {
+      const ids = customerPrices.map((cp: any) => String(cp.cliente_id ?? "").trim()).filter(Boolean);
+      if (new Set(ids).size !== ids.length) faltando.push("Customer prices: the same customer is used twice");
+    }
     // Repetida quebra de dois jeitos: `21000 cardinality_violation` no upsert
     // (DEPOIS de o DELETE ja ter sido commitado), ou — pior, silencioso — trocar a
     // linha A para a tabela B que ja esta na tela com o mesmo preco: nenhuma das
@@ -451,7 +462,8 @@ const ProductEdit = () => {
       .filter((v: any) => (v.codigo ?? "").trim())
       .filter((v: any) => {
         const n = Number(String(v.quantidade ?? "").trim());
-        return !Number.isFinite(n) || n < 0;
+        // Negativo ja gravado (pedido concluido antes da entrada) passa se nao foi mexido.
+        return !Number.isFinite(n) || (n < 0 && n !== variantesLidasRef.current.get(v.id)?.quantidade);
       })
       .map((v: any) => String(v.codigo).trim());
     if (variantesRuins.length > 0) {
@@ -629,14 +641,28 @@ const ProductEdit = () => {
       // Sem a condicao, TODO produto de pre-venda e TODO com backorder virava
       // ineditavel. A regra saiu para `travaDeReservadoSeAplica`, que espelha o
       // `_enforce` do banco e tem teste que EXECUTA.
+      // ESTOQUE SO VAI NO UPDATE SE O ADMIN MEXEU NELE. Pedido concluido e check-in
+      // de producao mudam `estoque_total` sem tocar em `admin_rev`: regravar o
+      // valor carregado desfazia a baixa/entrada ao salvar qualquer outro campo.
+      const estoqueLido = estoqueCarregadoRef.current;
+      const mexeuNoEstoque = form.estoque_total !== estoqueLido;
+      if (!mexeuNoEstoque) delete payload.estoque_total;
       const travaEstoque = travaDeReservadoSeAplica({
         estoqueAtual: estoqueCarregadoRef.current,
         estoqueNovo: form.estoque_total,
         permitirBackorder: form.permitir_backorder,
         statusProduto: form.status_produto,
       });
+      const travaReservado = travaEstoque ? (q: any) => q.lte("estoque_reservado", form.estoque_total) : undefined;
+      // Mesmo molde de `Estoque.tsx`: quando o admin muda a quantidade, o valor
+      // LIDO entra como filtro no mesmo statement do update.
       const r = await gravarComToken(supabase, "produtos", productId, payload, revAtual,
-        travaEstoque ? (q: any) => q.lte("estoque_reservado", form.estoque_total) : undefined);
+        mexeuNoEstoque
+          ? (q: any) => {
+              const lido = q.eq("estoque_total", estoqueLido);
+              return travaReservado ? travaReservado(lido) : lido;
+            }
+          : undefined);
       if (r.tipo === "recusado") {
         // O PostgREST respondeu com `code`: a transacao abortou, nada foi escrito e
         // o token da tela continua valendo. Corrigir o campo e salvar de novo
@@ -661,11 +687,19 @@ const ProductEdit = () => {
         // APAGADO (`Produtos.tsx` deleta). Acusar de "salvou" quem apagou seria
         // mentira, e a acao que o admin toma e a mesma nos dois casos.
         setSaving(false);
+        // Dois filtros podem ter barrado: o estoque mudou, ou o reservado passou.
+        let motivoEstoque = `Nothing was saved: there are more units reserved by open orders than the quantity you entered (${form.estoque_total}). Raise the quantity or wait for those orders to be fulfilled.`;
+        if (r.porFiltroExtra) {
+          const { data: atual } = await supabase.from("produtos").select("estoque_total").eq("id", productId).maybeSingle();
+          if (!atual || atual.estoque_total !== estoqueLido) {
+            motivoEstoque = `Nothing was saved: the stock changed ${atual ? `to ${atual.estoque_total} ` : ""}while you had this product open (was ${estoqueLido}). Reload the page before changing the quantity.`;
+          }
+        }
         // `porFiltroExtra`: o token AINDA vale, entao nao foi colega nenhum — foi a
         // trava de estoque reservado. Dizer "someone else saved" aqui mandaria o
         // admin recarregar a ficha para ver exatamente o mesmo numero.
         toast.error(r.porFiltroExtra
-          ? `Nothing was saved: there are more units reserved by open orders than the quantity you entered (${form.estoque_total}). Raise the quantity or wait for those orders to be fulfilled.`
+          ? motivoEstoque
           : "Nothing was saved: this product was changed or removed by someone else while you had it open. Reload the page before saving again.");
         return;
       }
@@ -749,18 +783,19 @@ const ProductEdit = () => {
     // chamadas no `preco_autoritativo` e no `pricing.ts`.
     // Ver `supabase/migrations/20260828040000_desconto_sai_do_preco.sql`.
 
-    // Customer prices
-    await delOrFail("produto_precos_cliente", "customer prices");
-    if (customerPrices.length > 0) {
-      orFail(await supabase.from("produto_precos_cliente").insert(customerPrices.map(cp => ({ ...cp, produto_id: pid, id: undefined }))), "customer prices");
-    }
-
+    // Customer prices e related products NAO usam delete+insert: ver
+    // `sincronizaFilhas` (nada e apagado se a gravacao falhar).
+    const sincroniza = async (tabela: string, chave: string, linhas: any[], what: string) => {
+      try {
+        await sincronizaFilhas(supabase, tabela, pid, chave, linhas);
+      } catch (e: any) {
+        throw new Error(`Failed to save ${what}: ${e?.message ?? e}`);
+      }
+    };
+    await sincroniza("produto_precos_cliente", "cliente_id", customerPrices, "customer prices");
     // Related products — ignora linhas sem produto escolhido (FK invalida).
-    await delOrFail("produtos_relacionados", "related products");
-    const relValid = relatedProducts.filter(rp => rp.produto_relacionado_id);
-    if (relValid.length > 0) {
-      orFail(await supabase.from("produtos_relacionados").insert(relValid.map(rp => ({ ...rp, produto_id: pid, id: undefined }))), "related products");
-    }
+    await sincroniza("produtos_relacionados", "produto_relacionado_id",
+      relatedProducts.filter(rp => rp.produto_relacionado_id), "related products");
 
     // Assigned options
     await delOrFail("produto_opcoes", "assigned options");
@@ -780,7 +815,10 @@ const ProductEdit = () => {
     // lixeira e salvar deixaria o preco vivo no banco com a tela mostrando que
     // sumiu — numa tabela de dinheiro, isso e pior que o problema original.
     {
-      const idsNaTela = priceLists.map((pl) => pl.tabela_preco_id).filter(Boolean);
+      // Copia ANTES de qualquer await, pelo mesmo motivo das variantes: o snapshot
+      // tem que ser o que foi enviado, nao o que esta na tela depois.
+      const enviadas = priceLists.map((pl) => ({ ...pl }));
+      const idsNaTela = enviadas.map((pl) => pl.tabela_preco_id).filter(Boolean);
       const removidos = Object.keys(origPriceLists).filter((id) => !idsNaTela.includes(id));
       if (removidos.length > 0) {
         const { error } = await supabase.from("tabela_preco_itens")
@@ -790,7 +828,7 @@ const ProductEdit = () => {
 
       // So o que MUDOU. Linha intocada nao e reescrita, entao mantem a origem que
       // ja tinha — e a auto-cura do sync continua valendo para ela.
-      const sujos = priceLists.filter((pl) => pl.tabela_preco_id
+      const sujos = enviadas.filter((pl) => pl.tabela_preco_id
         && origPriceLists[pl.tabela_preco_id] !== pl.preco);
       if (sujos.length > 0) {
         orFail(await supabase.from("tabela_preco_itens").upsert(
@@ -818,7 +856,7 @@ const ProductEdit = () => {
       // tela diz "Product saved" e mostra X, e o banco nao tem X — o cliente
       // daquela tabela passa a pagar o preco base.
       setOrigPriceLists(Object.fromEntries(
-        priceLists.filter((p) => p.tabela_preco_id).map((p) => [p.tabela_preco_id, p.preco]),
+        enviadas.filter((p) => p.tabela_preco_id).map((p) => [p.tabela_preco_id, p.preco]),
       ));
     }
 
@@ -865,8 +903,9 @@ const ProductEdit = () => {
     if (varLerErr) throw new Error("Failed to read variants: " + varLerErr.message);
     const varObsoletas = (varExistentes ?? []).map((v: any) => v.id).filter((id: string) => !idsNaTela.has(id));
     if (varObsoletas.length > 0) {
-      const { error } = await supabase.from("produto_variantes").delete().in("id", varObsoletas);
+      const { data: apagadas, error } = await supabase.from("produto_variantes").delete().in("id", varObsoletas).select("id");
       if (error) throw new Error("Failed to remove variants: " + error.message);
+      if ((apagadas?.length ?? 0) < varObsoletas.length) throw new Error("Failed to remove variants: they were not deleted (no permission, or already removed). Reload the page.");
     }
 
     // O `id` da variante recem-criada volta pro state. Sem isso, ela continua sem
@@ -881,6 +920,10 @@ const ProductEdit = () => {
     // `filter` preserva a referencia e os handlers mutam o objeto in-place, entao a
     // identidade sobrevive a digitacao.
     const idsNovos = new Map<any, string>();
+    // Variantes que nao puderam ser gravadas. So lanca no fim: o resto do save
+    // (inclusive privacidade) nao depende delas.
+    const recusadas: string[] = [];
+    let recusadaComQtd = false;
     // `finally`: aplica os ids JA obtidos mesmo se um insert falhar no meio. Sem
     // isso, as variantes ja inseridas ficavam sem id no state e o proximo Save as
     // DUPLICARIA (nao ha UNIQUE em produto_id+codigo).
@@ -892,14 +935,43 @@ const ProductEdit = () => {
           // corresponde mais ao produto da tela grava estoque e preco no produto
           // errado — sem erro nenhum, porque a linha existe. Com o par, um id
           // estranho ao produto atualiza zero linhas em vez da linha errada.
-          const { error } = await supabase.from("produto_variantes")
-            .update(campos(v)).eq("id", v.id).eq("produto_id", pid);
+          // Variante intocada NAO e gravada: o manager nao tem policy de escrita
+          // aqui, e o UPDATE sem mudanca voltava zero linhas em todo save dele.
+          const anterior = variantesLidasRef.current.get(v.id);
+          if (anterior && JSON.stringify(campos(v)) === JSON.stringify(campos(anterior))) continue;
+          // Mesma regra do produto: `quantidade` so vai se o admin mexeu, e entao
+          // condicionada ao valor lido — venda concluida baixa essa coluna.
+          const dados: Partial<ReturnType<typeof campos>> = campos(v);
+          const lida: number | null = anterior?.quantidade ?? null;
+          const nova = dados.quantidade!;
+          const mexeu = nova !== Math.trunc(Number(lida));
+          if (!mexeu) delete dados.quantidade;
+          let q: any = supabase.from("produto_variantes")
+            .update(dados).eq("id", v.id).eq("produto_id", pid);
+          if (mexeu) {
+            q = lida === null ? q.is("quantidade", null) : q.eq("quantidade", lida);
+            if (travaDeReservadoSeAplica({
+              estoqueAtual: lida, estoqueNovo: nova,
+              permitirBackorder: form.permitir_backorder, statusProduto: form.status_produto,
+            })) q = q.lte("estoque_reservado", nova);
+          }
+          const { data, error } = await q.select("id");
           if (error) throw new Error("Failed to save variants: " + error.message);
+          if (nadaFoiEscrito(data, error)) {
+            recusadas.push(String(v.codigo).trim());
+            recusadaComQtd ||= mexeu;
+          } else variantesLidasRef.current.set(v.id, { ...anterior, ...dados });
         } else {
+          // Fotografado ANTES do await: os inputs mutam `v` in-place, e o que for
+          // digitado durante o insert nao pode virar "valor lido".
+          const enviados = campos(v);
           const { data, error } = await supabase.from("produto_variantes")
-            .insert({ produto_id: pid, ...campos(v) }).select("id").single();
+            .insert({ produto_id: pid, ...enviados }).select("id").single();
           if (error) throw new Error("Failed to save variants: " + error.message);
-          if (data?.id) idsNovos.set(v, data.id as string);
+          if (data?.id) {
+            idsNovos.set(v, data.id as string);
+            variantesLidasRef.current.set(data.id as string, enviados);
+          }
         }
       }
     } finally {
@@ -933,6 +1005,12 @@ const ProductEdit = () => {
     if (cliRows.length > 0) {
       const { error: cliErr } = await (supabase as any).from("produto_cliente_acesso").insert(cliRows);
       if (cliErr) throw new Error("Failed to save per-customer access (privacy): " + cliErr.message);
+    }
+
+    if (recusadas.length > 0) {
+      const causas = "your role may not have permission to edit variants, it was removed"
+        + (recusadaComQtd ? ", its stock changed, or open orders reserve more than you typed" : "");
+      throw new Error(`Variant ${recusadas.join(", ")} was NOT saved. Possible causes: ${causas}. The rest was saved. Reload the page before editing it again.`);
     }
   };
 

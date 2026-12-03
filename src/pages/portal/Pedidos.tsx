@@ -15,6 +15,7 @@ import { ORDER_STATUSES, statusLabel, statusBadge as statusBadgeClass } from "@/
 import { formatOpcao } from "@/lib/variants";
 
 import { getProductPrice } from "@/lib/pricing";
+import { quantidadeDoReorder, descreverCorte } from "@/lib/quantidadeReorder";
 import { paginasVisiveis, paginaValida } from "@/lib/paginacao";
 const STATUS_OPTIONS = [{ value: "", label: "Please select..." }, ...ORDER_STATUSES];
 
@@ -196,7 +197,7 @@ const Pedidos = () => {
 
   const handleReorder = async (pedidoId: string) => {
     setReordering(pedidoId);
-    const { data: itens, error: itensErr } = await supabase.from("pedido_itens").select("*").eq("pedido_id", pedidoId);
+    const { data: itens, error: itensErr } = await supabase.from("pedido_itens").select("*").eq("pedido_id", pedidoId).order("created_at");
     // Falha de consulta virava "No items found" — diagnostico falso, e o cliente
     // conclui que o pedido dele esta vazio.
     if (itensErr) { console.error(itensErr); toast.error("Could not load the order items. Please try again."); setReordering(null); return; }
@@ -226,7 +227,7 @@ const Pedidos = () => {
     };
 
     const prods = await emLotes<any>(productIds as string[], (lote) => supabase.from("produtos")
-      .select("id, preco, estoque_total, estoque_reservado, quantidade_minima, unidade_venda, imagem_url")
+      .select("id, preco, estoque_total, estoque_reservado, quantidade_minima, unidade_venda, imagem_url, status_produto")
       .in("id", lote));
     const vars = variantIds.length
       ? await emLotes<any>(variantIds, (lote) => supabase.from("produto_variantes")
@@ -256,6 +257,7 @@ const Pedidos = () => {
     const produtosComVariante = new Set<string>(todasVariantes.map((r: any) => r.produto_id));
     let added = 0;
     const perdidos: string[] = [];
+    const cortados: string[] = [];
     // `as any`: `variante_id` foi adicionada em 20260802130000 e os types gerados
     // do Supabase (src/integrations/supabase/types.ts) ainda não foram regerados
     // contra o schema novo. Sem o cast, o tsc reclama de coluna inexistente.
@@ -301,6 +303,10 @@ const Pedidos = () => {
       } catch (e) {
         console.error("[re-order] preco do cliente falhou, usando o preco base", item.produto_id, e);
       }
+      const quantidade = quantidadeDoReorder({
+        pedida: item.quantidade, disponivel, minima: prod.quantidade_minima, statusProduto: prod.status_produto,
+      });
+      if (quantidade < item.quantidade) cortados.push(descreverCorte(item.nome_produto, item.quantidade, quantidade, disponivel));
       addItem({
         produto_id: item.produto_id,
         variante_id: item.variante_id ?? null,
@@ -308,7 +314,7 @@ const Pedidos = () => {
         nome: item.nome_produto,
         sku: v?.codigo || item.sku || "",
         preco: precoCliente,
-        quantidade: Math.min(item.quantidade, Math.max(disponivel, prod.quantidade_minima ?? 1)),
+        quantidade,
         unidade_venda: prod.unidade_venda ?? "UN",
         quantidade_minima: prod.quantidade_minima ?? 1,
         estoque_disponivel: disponivel, // estoque REAL (antes inflava p/ 99 e furava a validação)
@@ -317,6 +323,7 @@ const Pedidos = () => {
       added++;
     }
     if (added > 0) toast.success(`${added} item(s) added to cart`);
+    if (cortados.length) toast.warning(cortados.join("; "));
     if (perdidos.length) {
       toast.error(`Not re-ordered (option no longer available): ${[...new Set(perdidos)].join(", ")}`);
     }

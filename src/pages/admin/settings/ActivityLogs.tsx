@@ -179,7 +179,9 @@ const ActivityLogs = () => {
     setLoading(false);
   };
 
-  useEffect(() => { fetchLogs(page); }, [page]);
+  // `limpezas`: o Clear precisa reler DEPOIS do render que ja tem os filtros vazios.
+  const [limpezas, setLimpezas] = useState(0);
+  useEffect(() => { fetchLogs(page); }, [page, limpezas]);
 
   // FILTRO MUDOU => VOLTA PARA A PAGINA 1.
   //
@@ -199,7 +201,7 @@ const ActivityLogs = () => {
     setFilterFrom("");
     setFilterTo("");
     setPage(1);
-    setTimeout(() => fetchLogs(1), 0);
+    setLimpezas(n => n + 1);
   };
 
   const setQuickRange = (days: number) => {

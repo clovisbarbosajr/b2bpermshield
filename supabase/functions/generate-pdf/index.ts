@@ -39,7 +39,33 @@ async function _embedLogo(pdfDoc: PDFDocument, url: string) {
     return await pdfDoc.embedJpg(bytes);
   } catch { return null; }
 }
-async function generateOrderPdf(data: PdfOrderData): Promise<Uint8Array> {
+// As fontes padrao do pdf-lib so codificam WinAnsi: qualquer outro caractere
+// (emoji, "″", "≥") LANCA, e o pedido ficava sem PDF. Troca antes de desenhar.
+const _WINANSI = /^[\x20-\x7E\xA0-\xAC\xAE-\xFF€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ]$/;
+const _TROCAS: Record<string, string> = { "″": '"', "′": "'", "≥": ">=", "≤": "<=", "−": "-", "‐": "-", "‑": "-", "→": "->", "⁄": "/", "\u00AD": "-" };
+function _winAnsi(v: unknown): string {
+  const s = String(v ?? "").normalize("NFC").replace(/\r\n?/g, "\n").replace(/[\p{M}\u200D]/gu, "");
+  return Array.from(s, (c) => {
+    if (c === "\n" || _WINANSI.test(c)) return c;
+    if (_TROCAS[c]) return _TROCAS[c];
+    if (/\s/.test(c)) return " ";
+    const base = Array.from(c.normalize("NFKD").replace(/\p{M}/gu, ""), (b) => _TROCAS[b] ?? b).join("");
+    return base && Array.from(base).every((b) => _WINANSI.test(b)) ? base : "?";
+  }).join("");
+}
+function _pdfSeguro(d: PdfOrderData): PdfOrderData {
+  const linha = (v: unknown) => _winAnsi(v).replace(/\n/g, " ");
+  return {
+    ...d,
+    orderNumber: linha(d.orderNumber), orderDate: linha(d.orderDate), poNumber: linha(d.poNumber),
+    deliveryDate: linha(d.deliveryDate), customerName: linha(d.customerName), customerContact: linha(d.customerContact),
+    customerEmail: linha(d.customerEmail), companyName: linha(d.companyName), companyEmail: linha(d.companyEmail),
+    customerAddress: _winAnsi(d.customerAddress), companyAddress: _winAnsi(d.companyAddress), notes: _winAnsi(d.notes),
+    items: d.items.map((i) => ({ ...i, sku: linha(i.sku), name: linha(i.name) })),
+  };
+}
+async function generateOrderPdf(bruto: PdfOrderData): Promise<Uint8Array> {
+  const data = _pdfSeguro(bruto);
   const pdfDoc = await PDFDocument.create();
   const bold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const regular = await pdfDoc.embedFont(StandardFonts.Helvetica);
@@ -174,7 +200,23 @@ function fmtDate(d: string | null | undefined): string {
     dt.getUTCDate().toString().padStart(2, "0") + "/" +
     dt.getUTCFullYear();
 }
-
+// Copia de src/lib/ruaComNumero.ts (o deploy nao leva `src/`); o teste em
+// send-email/ reprova se divergirem. Igual em send-email/index.ts.
+function ruaComNumero(logradouro?: string | null, numero?: string | null): string {
+  const escapar = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const FIM = String.raw`(?=$|[\s,;)]|\.(?:\s|$))`;
+  const UNIDADE = String.raw`(?:#|\b(?:ste|suite|unit|apt)\b\.?)\s*#?\s*`;
+  const rua = (logradouro ?? "").trim();
+  const n = (numero ?? "").trim();
+  if (!n.replace(/[#\s,;.]/g, "")) return rua;
+  if (!rua) return n;
+  const nomeDeVia = /^\d+[a-z]?\s+mile\b/i.test(rua); // "7 Mile Road" e nome de via
+  if (!nomeDeVia && new RegExp(`^${escapar(n)}${FIM}`, "i").test(rua)) return rua;
+  if (nomeDeVia || !/^\d+[a-z]?\s/i.test(rua)) return `${n} ${rua}`;
+  const solto = n.replace(new RegExp(`^${UNIDADE}`, "i"), "") || n;
+  if (new RegExp(`${UNIDADE}${escapar(solto)}${FIM}`, "i").test(rua)) return rua;
+  return /^(?:ste|suite|unit|apt)\b/i.test(n) ? `${rua} ${n}` : `${rua} #${solto}`;
+}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -286,7 +328,7 @@ Deno.serve(async (req) => {
     // Customer address organizado em 3 linhas: rua / cidade, estado / zip.
     const customerAddress = endereco
       ? [
-          [endereco.logradouro, endereco.complemento].filter(Boolean).join(" "),
+          [ruaComNumero(endereco.logradouro, endereco.numero), endereco.complemento].filter(Boolean).join(" "),
           endereco.cidade && endereco.estado ? `${endereco.cidade}, ${endereco.estado}` : (endereco.cidade || endereco.estado),
           endereco.cep,
         ].filter(Boolean).join("\n")

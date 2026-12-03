@@ -17,6 +17,8 @@ import { Plus, ChevronLeft, ChevronRight, Pencil, X, Download } from "lucide-rea
 import { toast } from "sonner";
 import { ORDER_STATUSES, statusLabel, statusBadge, canonicalStatus } from "@/lib/orderStatuses";
 import { categoryTreeOptions } from "@/lib/categoryTree";
+import { liberaCobrancaCancelada } from "@/lib/liberaCobrancaCancelada";
+import { nadaFoiEscrito } from "@/lib/linhaAfetada";
 
 // Os 7 status do B2BWave (fonte única).
 const statusOptions = ORDER_STATUSES;
@@ -209,13 +211,16 @@ const AdminPedidos = () => {
         : `Move order #${numero} out of Complete? This puts the ordered quantities back into stock.`;
       if (!confirm(msg)) return;
     }
-    const { error } = await supabase.from("pedidos").update({ status: newStatus as any }).eq("id", pedidoId);
-    if (error) {
-      toast.error("Error updating status");
+    // `.select("id")`: sob RLS a recusa nao traz `error`, so zero linhas.
+    const { data: changed, error } = await supabase.from("pedidos").update({ status: newStatus as any }).eq("id", pedidoId).select("id");
+    if (error || nadaFoiEscrito(changed, error)) {
+      toast.error("Error updating status: " + (error?.message ?? "nothing was changed (no permission, or the order no longer exists)."));
+      fetchData();
       return;
     }
     setPedidos((prev) => prev.map((p) => p.id === pedidoId ? { ...p, status: newStatus } : p));
     toast.success("Status updated");
+    void liberaCobrancaCancelada(pedidoId, newStatus);
   };
 
   const fmt = (v: number) => `$ ${Number(v).toFixed(2)}`;

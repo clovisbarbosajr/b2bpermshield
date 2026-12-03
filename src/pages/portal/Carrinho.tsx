@@ -5,7 +5,6 @@ import { checkCartStock } from "@/lib/stock";
 import { precoDoItem, clienteDoPortal, AVISO_PRECO_INCERTO } from "@/lib/precoDoItem";
 import { fetchAllRows } from "@/lib/fetchAllRows";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ShoppingBag, X, Trash2, ChevronRight, Bookmark, RotateCcw, AlertTriangle } from "lucide-react";
@@ -14,6 +13,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
+import QtyInput from "./QtyInput";
 
 // Chave POR USUÁRIO (antes era global -> "saved for later" de um usuário aparecia
 // pra outro no mesmo navegador). Espelha o padrão do carrinho (b2b_cart_<uid>).
@@ -408,8 +408,7 @@ const Carrinho = () => {
                     </TableCell>
                     <TableCell>${Number(item.preco).toFixed(2)}</TableCell>
                     <TableCell>
-                      <Input
-                        type="number"
+                      <QtyInput
                         min={item.quantidade_minima}
                         {...(insufficientItems.has(cartKey(item))
                           // Teto FRESCO, do watcher de 10s. `item.estoque_disponivel`
@@ -419,7 +418,7 @@ const Carrinho = () => {
                           ? { max: insufficientItems.get(cartKey(item)) }
                           : {})}
                         value={item.quantidade}
-                        onChange={e => updateQuantity(cartKey(item), parseInt(e.target.value) || item.quantidade_minima)}
+                        onCommit={n => updateQuantity(cartKey(item), n)}
                         className="h-8 w-20"
                         disabled={unavailableItems.has(cartKey(item))}
                       />

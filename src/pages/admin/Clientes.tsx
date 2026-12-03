@@ -17,6 +17,7 @@ import { Search, ChevronLeft, ChevronRight, Plus, Mail, Download, X, Pencil, Eye
 import { fetchAllRows } from "@/lib/fetchAllRows";
 import { toast } from "sonner";
 import { useAuth } from "@/contexts/AuthContext";
+import { nadaFoiEscrito } from "@/lib/linhaAfetada";
 
 const PAGE_SIZE = 25;
 
@@ -41,7 +42,7 @@ export const filtrosDaUrl = (params: URLSearchParams): Partial<typeof emptyFilte
 const AdminClientes = () => {
   const navigate = useNavigate();
   // "View as" é SÓ pra admin (regra de negócio) — manager/warehouse nem veem o botão.
-  const { role } = useAuth();
+  const { role, hasPermission } = useAuth();
   const isAdmin = role === "admin";
   const [clientes, setClientes] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -263,8 +264,10 @@ const AdminClientes = () => {
       ? `\n\n⚠ This ALSO deletes ${nPedidos} order${nPedidos > 1 ? "s" : ""} and every item in them. This cannot be undone.`
       : "";
     if (!confirm(`Permanently delete "${c.empresa || c.nome || c.email}"?\nThis also deletes the login (if any), freeing the email for re-registration.${avisoPedidos}`)) return;
-    const { error } = await supabase.from("clientes").delete().eq("id", c.id);
+    const { data: apagados, error } = await supabase.from("clientes").delete().eq("id", c.id).select("id");
     if (error) { toast.error(`Could not delete: ${error.message}`); return; }
+    // RLS nao da erro em DELETE: filtra a linha. Parar aqui, antes de mexer no login.
+    if (nadaFoiEscrito(apagados, error)) { toast.error("Nothing was deleted — you do not have permission, or the customer no longer exists."); return; }
     // Libera o LOGIN também (senão o email fica "preso" — não recadastra nunca).
     // A função recusa sozinha logins de staff ou ainda usados por outra ficha.
     if (c.user_id) {
@@ -572,9 +575,11 @@ const AdminClientes = () => {
                           <Users className="h-3.5 w-3.5" />
                         </Button>
                       )}
-                      <Button variant="default" size="icon" className="h-7 w-7 bg-destructive hover:bg-destructive/90" onClick={(e) => handleDelete(e, c)} title="Delete permanently (also frees the login/email)">
-                        <X className="h-3.5 w-3.5 font-bold" />
-                      </Button>
+                      {hasPermission("delete_customers") && (
+                        <Button variant="default" size="icon" className="h-7 w-7 bg-destructive hover:bg-destructive/90" onClick={(e) => handleDelete(e, c)} title="Delete permanently (also frees the login/email)">
+                          <X className="h-3.5 w-3.5 font-bold" />
+                        </Button>
+                      )}
                     </div>
                   </TableCell>
                 </TableRow>

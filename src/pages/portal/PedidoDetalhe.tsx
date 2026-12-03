@@ -10,6 +10,8 @@ import { Download } from "lucide-react";
 import { toast } from "sonner";
 import { statusLabel, statusBadge } from "@/lib/orderStatuses";
 import { formatOpcao } from "@/lib/variants";
+import { quantidadeDoReorder, descreverCorte } from "@/lib/quantidadeReorder";
+import { ruaComNumero } from "@/lib/ruaComNumero";
 import { precoDoItem, AVISO_PRECO_INCERTO } from "@/lib/precoDoItem";
 // Uma definicao so para as tres telas do historico — ver `Pedidos.tsx`.
 import { escoparPelaRls } from "./Pedidos";
@@ -105,7 +107,7 @@ const PedidoDetalhe = () => {
         { data: ship, error: shipErr },
         { data: pay, error: payErr },
       ] = await Promise.all([
-        supabase.from("pedido_itens").select("*").eq("pedido_id", id),
+        supabase.from("pedido_itens").select("*").eq("pedido_id", id).order("created_at"),
         p.endereco_entrega_id
           ? supabase.from("enderecos").select("*").eq("id", p.endereco_entrega_id).maybeSingle()
           : Promise.resolve({ data: null, error: null }),
@@ -147,7 +149,7 @@ const PedidoDetalhe = () => {
         toast.warning("Some delivery details could not be loaded.");
       }
       setItens(items ?? []);
-      setEndereco(addr);
+      setEndereco(addr ? { ...addr, logradouro: ruaComNumero(addr.logradouro, addr.numero) } : addr);
       setShippingOption(ship);
       setPaymentOption(pay);
       setLoading(false);
@@ -180,7 +182,7 @@ const PedidoDetalhe = () => {
     // Sem ela, repetir a linha mandava o produto-pai (tamanho/cor errados).
     const [{ data: prod }, { data: v }] = await Promise.all([
       supabase.from("produtos")
-        .select("id, preco, estoque_total, estoque_reservado, quantidade_minima, unidade_venda, imagem_url")
+        .select("id, preco, estoque_total, estoque_reservado, quantidade_minima, unidade_venda, imagem_url, status_produto")
         .eq("id", item.produto_id).maybeSingle(),
       item.variante_id
         ? supabase.from("produto_variantes")
@@ -234,6 +236,9 @@ const PedidoDetalhe = () => {
     });
     if (incerto) toast.warning(AVISO_PRECO_INCERTO);
 
+    const quantidade = quantidadeDoReorder({
+      pedida: item.quantidade, disponivel, minima: prod.quantidade_minima, statusProduto: prod.status_produto,
+    });
     addItem({
       produto_id: item.produto_id,
       variante_id: item.variante_id ?? null,
@@ -241,13 +246,17 @@ const PedidoDetalhe = () => {
       nome: item.nome_produto,
       sku: v?.codigo || item.sku || "",
       preco,
-      quantidade: Math.min(item.quantidade, Math.max(disponivel, 1)),
+      quantidade,
       unidade_venda: prod.unidade_venda ?? "UN",
       quantidade_minima: prod.quantidade_minima ?? 1,
       estoque_disponivel: disponivel,   // estoque REAL (antes era Math.max(...,99) -> oversell)
       imagem_url: v?.imagem_url || prod.imagem_url || null,
     });
-    toast.success(`${item.nome_produto} added to cart`);
+    if (quantidade < item.quantidade) {
+      toast.warning(descreverCorte(item.nome_produto, item.quantidade, quantidade, disponivel));
+    } else {
+      toast.success(`${item.nome_produto} added to cart`);
+    }
     } finally {
       adicionandoRef.current.delete(item.id);
       setAdicionando((atual) => atual.filter((x) => x !== item.id));
