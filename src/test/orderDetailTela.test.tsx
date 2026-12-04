@@ -25,6 +25,7 @@ vi.mock("@/integrations/supabase/client", () => {
       if (table === "pedido_itens" && (op === "update" || op === "delete")) {
         return { data: h.db.blocked ? [] : [{ id: "i1" }], error: null };
       }
+      if (table === "pedidos" && op === "delete" && h.db.blocked) return { data: [], error: null };
       if (table === "pedidos" && op === "update" && h.db.blocked) return { data: [], error: null };
       if (table === "pedidos" && op === "update") return { data: { ...h.db.order, ...payload }, error: null };
       if (op === "insert") return { data: table === "pedidos" ? { id: "o9", numero: 9 } : [], error: null };
@@ -52,7 +53,7 @@ vi.mock("@/integrations/supabase/client", () => {
   };
 });
 vi.mock("@/contexts/AuthContext", () => ({
-  useAuth: () => ({ role: "x", hasPermission: (k: string) => h.perms[k] === true }),
+  useAuth: () => ({ role: h.db.role ?? "x", hasPermission: (k: string) => h.perms[k] === true }),
 }));
 vi.mock("@/hooks/useActivityLog", () => ({ useActivityLog: () => ({ log: () => {} }) }));
 vi.mock("@/components/layouts/AdminLayout", () => ({ default: ({ children }: any) => <div>{children}</div> }));
@@ -258,6 +259,20 @@ describe("existing order", () => {
     blur(price());
     await waitFor(() => expect(h.toast.success).toHaveBeenCalledWith("Price updated"));
     expect(itemWrites()[0].payload).toMatchObject({ preco_unitario: 0, subtotal: 0 });
+  });
+
+  it("deleting an order is a single delete (the cascade takes the items), and 0 rows is a failure", async () => {
+    h.db.role = "admin";
+    h.db.order.status = "complete";
+    await existing();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    h.db.blocked = true;
+    click(buttons("Delete order")[0]);
+    await waitFor(() => expect(h.toast.error).toHaveBeenCalledWith(expect.stringMatching(/delete the order: nothing/)));
+    h.db.blocked = false;
+    click(buttons("Delete order")[0]);
+    await waitFor(() => expect(h.toast.success).toHaveBeenCalledWith("Order deleted"));
+    expect(h.writes.filter((w) => w.op === "delete").map((w) => w.table)).toEqual(["pedidos", "pedidos"]);
   });
 
   it("zero affected rows on price, line field and delete is reported as failure", async () => {

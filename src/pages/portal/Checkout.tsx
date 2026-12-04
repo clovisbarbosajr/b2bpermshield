@@ -1129,10 +1129,22 @@ const Checkout = () => {
         // O SERVIDOR confere na Stripe, cancela a intencao e solta o
         // `payment_intent_id`; sem isso o desfazer e recusado (ROLLBACK_PAID).
         // So depois disso da para afirmar que o pagamento falhou.
-        const { error: abErr } = await supabase.functions.invoke("stripe-checkout", {
+        const { data: abData, error: abErr } = await supabase.functions.invoke("stripe-checkout", {
           body: { action: "abandon_payment_intent", pedido_id: pedido.id },
         });
         if (abErr) {
+          // Funcao antiga publicada (sem a acao) e cartao comprovadamente nao cobrado:
+          // mantem o carrinho para corrigir. Nao desfaz: o pedido fica de pe, nao pago.
+          if (["card_error", "validation_error"].includes((confirmError as any).type)
+              && !["succeeded", "processing"].includes((confirmError as any).payment_intent?.status)
+              && /Unknown action/.test(await motivoDaEdge(abData, abErr, ""))) {
+            toast.error(
+              `Payment failed: ${confirmError.message} Order #${pedido.numero} was left unpaid; contact us to cancel it.`,
+              { duration: Infinity },
+            );
+            setLoading(false);
+            return;
+          }
           console.error("[checkout] abandon_payment_intent falhou", pedido.id, abErr);
           return pagamentoIncerto();
         }

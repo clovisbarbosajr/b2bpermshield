@@ -15,6 +15,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Check, Truck, PackageCheck, Pencil, Trash2, ChevronDown, ChevronRight, StickyNote, Copy, Search, ArrowUp, ArrowDown, ArrowUpDown } from "lucide-react";
 import { toast } from "sonner";
 import { espelharTracking, espelharContainer } from "@/lib/espelhoContainer";
+import { avisoDeMudanca, condicaoDoCarregado, soAlterados } from "@/lib/gravaSoAlterado";
 
 type Row = {
   id: string; produto_id: string; quantidade: number; est_ready: string | null; est_entrega: string | null; numero_ordem: string | null;
@@ -60,7 +61,8 @@ const ProducaoStatus = () => {
   // depois de ela ja ter carregado. So a geracao mais recente pode escrever.
   const loadSeq = useRef(0);
   const [trackingEdit, setTrackingEdit] = useState<Record<string, string>>({});
-  const [receivingId, setReceivingId] = useState<string | null>(null);
+  // Retrato da linha no clique em Receive: e o que o operador confirma, mesmo apos um reload.
+  const [receiving, setReceiving] = useState<Row | null>(null);
   const [recvQty, setRecvQty] = useState<string>("");
   const [busy, setBusy] = useState<string | null>(null);
   const [editRow, setEditRow] = useState<Row | null>(null);
@@ -226,7 +228,7 @@ const ProducaoStatus = () => {
     if (!valor) return null;
     const { data, error } = await supabase.from("producao_pedidos")
       .update({ numero_container: valor })
-      .eq("id", id).is("numero_container", null)
+      .eq("id", id).is("numero_container", null).is("recebido_em", null)
       .select("numero_container").maybeSingle();
     // "Falhou" e "outro ja preencheu" davam os dois `data: null` — e o operador
     // via so "Tracking saved". A coluna Container nao esta na lista ativa (ver o
@@ -238,16 +240,42 @@ const ProducaoStatus = () => {
     return data?.numero_container ?? null;
   };
 
+  // A linha da tela passa a valer o gravado ja, sem esperar o load(): a proxima acao
+  // do mesmo operador compara com isto.
+  const atualizaLinha = (id: string, v: Partial<Row>) => setRows((rs) => rs.map((x) => x.id !== id ? x
+    : { ...x, ...v, produtos: (v.produto_id !== x.produto_id && produtos.find((p) => p.id === v.produto_id)) || x.produtos }));
+
+  // Escrita de tela velha so vale se o banco ainda mostra o carregado nas colunas
+  // `chaves`, e a condicao vai na propria escrita. `.select`: 0 linhas volta sem erro.
+  // true = gravou; false = mudou por fora; null = falhou (o que foi digitado fica).
+  const gravaSeIgual = async (linha: Row, chaves: string[], escrita: any) => {
+    const c = await condicaoDoCarregado(supabase, "producao_pedidos", linha.id, linha, chaves);
+    let falha = c.tipo === "erro" ? c.mensagem : undefined;
+    if (c.tipo === "ok") {
+      const { data, error } = await c.filtro(escrita.eq("id", linha.id)).select("*");
+      if (!error && data?.length) { atualizaLinha(linha.id, data[0]); return true; }
+      falha = error?.message;
+    }
+    toast.error(falha ?? "This item was already received, changed or removed by someone else. Nothing was saved.");
+    if (falha) return null;
+    load();
+    return false;
+  };
+  // Linha ja recebida nao aceita mais mudanca (so as notas).
+  const soSePendente = (linha: Row, chaves: string[], escrita: any) =>
+    gravaSeIgual(linha, chaves, escrita.is("recebido_em", null));
+
   const saveTracking = async (r: Row) => {
     const tracking = (trackingEdit[r.id] ?? r.tracking ?? "").trim();
     const patch: any = { tracking: tracking || null };
     if (tracking && r.status === "solicitado") patch.status = "a_caminho";
     setBusy(r.id);
-    const { error } = await supabase.from("producao_pedidos").update(patch).eq("id", r.id);
-    if (error) { setBusy(null); toast.error(error.message); return; }
+    const ok = await soSePendente(r, ["tracking"], supabase.from("producao_pedidos").update(patch));
+    if (!ok) { setBusy(null); if (ok === false) clearTrackingEdit(r.id); return; }
     // Tracking -> Container: este era o sentido que NAO existia. Vai num UPDATE
     // proprio e condicional — ver `espelhaContainerSeVazio`.
     const container = await espelhaContainerSeVazio(r.id, tracking, r.numero_container);
+    if (container) atualizaLinha(r.id, { produto_id: r.produto_id, numero_container: container });
     setBusy(null);
     log("updated", "production", r.id, `${r.produtos?.nome ?? "Item"} (qty ${r.quantidade})`, { field: "tracking", tracking: tracking || null, ...(container ? { container } : {}), ...(patch.status ? { status: patch.status } : {}) });
     clearTrackingEdit(r.id);
@@ -258,14 +286,15 @@ const ProducaoStatus = () => {
   const goOnTheWay = async (r: Row) => {
     const tracking = (trackingEdit[r.id] ?? r.tracking ?? "").trim();
     setBusy(r.id);
-    const { error } = await supabase.from("producao_pedidos").update({
+    const ok = await soSePendente(r, ["tracking"], supabase.from("producao_pedidos").update({
       status: "a_caminho",
       tracking: tracking || null,
-    }).eq("id", r.id);
-    if (error) { setBusy(null); toast.error(error.message); return; }
+    }));
+    if (!ok) { setBusy(null); if (ok === false) clearTrackingEdit(r.id); return; }
     // Mesmo espelhamento do saveTracking, e pelo mesmo caminho condicional:
     // avancar para "On the way" com tracking pendente tambem preenche o Container.
     const espelhoContainer = await espelhaContainerSeVazio(r.id, tracking, r.numero_container);
+    if (espelhoContainer) atualizaLinha(r.id, { produto_id: r.produto_id, numero_container: espelhoContainer });
     setBusy(null);
     // Registra tambem o container: "On the way" pode preenche-lo pelo espelho, e
     // ele e a chave do sync de ETA — escrever nele sem deixar rastro no audit log
@@ -276,9 +305,9 @@ const ProducaoStatus = () => {
 
   const setStatus = async (r: Row, status: string) => {
     setBusy(r.id);
-    const { error } = await supabase.from("producao_pedidos").update({ status }).eq("id", r.id);
+    const ok = await soSePendente(r, ["status"], supabase.from("producao_pedidos").update({ status }));
     setBusy(null);
-    if (error) { toast.error(error.message); return; }
+    if (!ok) return;
     log("updated", "production", r.id, `${r.produtos?.nome ?? "Item"} (qty ${r.quantidade})`, { status_before: r.status, status_after: status });
     load();
   };
@@ -286,12 +315,23 @@ const ProducaoStatus = () => {
   const openNotes = (r: Row) => { setNotesRow(r); setNotesText(r.notes ?? ""); };
   const saveNotes = async () => {
     if (!notesRow) return;
-    const { error } = await supabase.from("producao_pedidos").update({ notes: notesText || null }).eq("id", notesRow.id);
-    if (error) { toast.error(error.message); return; }
+    setBusy(notesRow.id);
+    const ok = await gravaSeIgual(notesRow, ["notes"], supabase.from("producao_pedidos").update({ notes: notesText || null }));
+    setBusy(null);
+    if (!ok) {
+      // Mantem o texto digitado e passa a comparar com o que esta no banco agora.
+      const { data } = await supabase.from("producao_pedidos").select("notes").eq("id", notesRow.id).maybeSingle();
+      if (data && data.notes !== notesRow.notes) {
+        // So o dialogo do mesmo item: o operador pode ter aberto outro enquanto isso.
+        setNotesRow((cur) => (cur?.id === notesRow.id ? { ...cur, notes: data.notes } : cur));
+        toast.error(avisoDeMudanca([["Notes", data.notes]]));
+      }
+      return;
+    }
     toast.success("Notes saved"); setNotesRow(null); load();
   };
 
-  const startReceive = (r: Row) => { setReceivingId(r.id); setRecvQty(String(r.quantidade)); };
+  const startReceive = (r: Row) => { setReceiving(r); setRecvQty(String(r.quantidade)); };
 
   const checkIn = async (r: Row) => {
     const q = parseInt(recvQty, 10);
@@ -308,13 +348,14 @@ const ProducaoStatus = () => {
     }
     if (!confirm(`Receive ${q} of "${r.produtos?.nome}"? This adds ${q} to inventory and cannot be undone here.`)) return;
     setBusy(r.id);
-    const { error } = await supabase.from("producao_pedidos")
-      .update({ status: "delivered", quantidade_recebida: q, recebido_em: new Date().toISOString(), recebido_por: user?.id ?? null }).eq("id", r.id);
+    // O gatilho credita o produto que estiver no banco: tem de ser o confirmado.
+    const ok = await soSePendente(r, ["produto_id", "quantidade"], supabase.from("producao_pedidos")
+      .update({ status: "delivered", quantidade_recebida: q, recebido_em: new Date().toISOString(), recebido_por: user?.id ?? null }));
     setBusy(null);
-    if (error) { toast.error("Error: " + error.message); return; }
+    if (!ok) { if (ok === false) setReceiving(null); return; }
     log("updated", "production", r.id, `${r.produtos?.nome ?? "Item"}`, { received_qty: q, ordered_qty: r.quantidade, status: "delivered", added_to_inventory: true });
     toast.success(`Received — ${q} added to inventory.`);
-    setReceivingId(null); load();
+    setReceiving(null); load();
   };
 
   const openEdit = (r: Row) => {
@@ -324,11 +365,13 @@ const ProducaoStatus = () => {
   const saveEdit = async () => {
     if (!editRow) return;
     if (!editForm.produto_id || !(parseInt(editForm.quantidade) > 0)) { toast.error("Product and quantity are required."); return; }
-    const patch: any = {
-      produto_id: editForm.produto_id, quantidade: parseInt(editForm.quantidade), status: editForm.status,
-      est_ready: editForm.est_ready || null, est_entrega: editForm.est_entrega || null,
-      numero_ordem: editForm.numero_ordem.trim() || null, numero_container: editForm.numero_container.trim() || null,
-    };
+    // So o que o operador mudou: reenviar o formulario inteiro desfazia o que outro gravou.
+    const colunas = (f: any) => ({
+      produto_id: f.produto_id, quantidade: parseInt(f.quantidade), status: f.status,
+      est_ready: f.est_ready || null, est_entrega: f.est_entrega || null,
+      numero_ordem: (f.numero_ordem ?? "").trim() || null, numero_container: (f.numero_container ?? "").trim() || null,
+    });
+    const patch: any = soAlterados(colunas(editForm), colunas(editRow));
     // ETA alterado A MAO deixa de ser "do tracker": limpa a marca de origem.
     // Sem isto o selo continuava — inclusive o VERDE "arrived", afirmando que o
     // container chegou, numa data que o admin acabou de digitar.
@@ -338,23 +381,25 @@ const ProducaoStatus = () => {
     // perdendo qtd, status, order # e container junto. Blindei a leitura no
     // `pedidosQuery` e tinha reaberto o mesmo risco aqui, na escrita — logo na
     // acao mais comum da tela, que e justamente mexer no ETA.
-    if ((editForm.est_entrega || null) !== (editRow.est_entrega || null)
-        && "eta_fonte" in (editRow as any)) {
+    if ("est_entrega" in patch && "eta_fonte" in (editRow as any)) {
       patch.eta_fonte = null;
       patch.eta_atualizado_em = null;
     }
     // Container -> Tracking.
     const espelhoTracking = espelharTracking(editForm.numero_container, editRow.tracking, editRow.numero_container);
     if (espelhoTracking) patch.tracking = espelhoTracking;
-    const { error } = await supabase.from("producao_pedidos").update(patch).eq("id", editRow.id);
-    if (error) { toast.error(error.message); return; }
+    const enviadas = Object.keys(patch).filter((k) => !k.startsWith("eta_"));
+    if (!enviadas.length) { setEditRow(null); return; }
+    // `produto_id` e `quantidade` sempre: nao editar em cima de outro item.
+    const chaves = [...new Set([...enviadas, "produto_id", "quantidade"])];
+    setBusy(editRow.id);
+    const ok = await soSePendente(editRow, chaves, supabase.from("producao_pedidos").update(patch));
+    setBusy(null);
+    if (!ok) { if (ok === false) setEditRow(null); return; }
+    const nomes: Record<string, string> = { quantidade: "qty_after", est_entrega: "eta", numero_ordem: "order_no", numero_container: "container" };
     log("updated", "production", editRow.id, `${editRow.produtos?.nome ?? "Item"}`, {
-      qty_before: editRow.quantidade, qty_after: parseInt(editForm.quantidade),
-      status: editForm.status, est_ready: editForm.est_ready || null, eta: editForm.est_entrega || null,
-      // Mesmo `.trim()` do patch: sem isso o banco grava "ABC" e o audit log
-      // grava "  ABC  " — ou "   " onde o banco gravou null.
-      order_no: editForm.numero_ordem.trim() || null, container: editForm.numero_container.trim() || null,
-      ...(patch.tracking ? { tracking: patch.tracking } : {}),
+      ...("quantidade" in patch ? { qty_before: editRow.quantidade } : {}),
+      ...Object.fromEntries(enviadas.map((k) => [nomes[k] ?? k, patch[k]])),
     });
     // O espelho pode ter gravado `tracking`, mas o input daquela linha na lista
     // guarda rascunho em `trackingEdit` e continuaria mostrando o texto ANTIGO —
@@ -366,8 +411,7 @@ const ProducaoStatus = () => {
 
   const remove = async (r: Row) => {
     if (!confirm(`Delete this production item ("${r.produtos?.nome}")? This cannot be undone.`)) return;
-    const { error } = await supabase.from("producao_pedidos").delete().eq("id", r.id);
-    if (error) { toast.error(error.message); return; }
+    if (!(await soSePendente(r, ["produto_id", "quantidade", "status", "numero_ordem", "numero_container"], supabase.from("producao_pedidos").delete()))) return;
     log("deleted", "production", r.id, `${r.produtos?.nome ?? "Item"} (qty ${r.quantidade})`, { status: r.status, order_no: r.numero_ordem, container: r.numero_container });
     toast.success("Deleted"); load();
   };
@@ -481,7 +525,7 @@ const ProducaoStatus = () => {
             ) : active.length === 0 ? (
               <TableRow><TableCell colSpan={8} className="text-center py-8 text-muted-foreground">Nothing active in production.</TableCell></TableRow>
             ) : active.map((r) => {
-              const isReceiving = receivingId === r.id;
+              const isReceiving = receiving?.id === r.id;
               return (
                 <TableRow key={r.id} className={r.status === "a_caminho" ? "bg-blue-50/40 dark:bg-blue-950/10" : ""}>
                   <TableCell className="font-medium">{r.produtos?.nome ?? "—"}{r.produtos?.sku && <span className="text-xs text-muted-foreground"> ({r.produtos.sku})</span>}</TableCell>
@@ -527,8 +571,8 @@ const ProducaoStatus = () => {
                     {isReceiving ? (
                       <div className="flex items-center gap-2 justify-end">
                         <Input type="number" min={0} className="h-8 w-20" value={recvQty} onChange={(e) => setRecvQty(e.target.value)} title="Received quantity" />
-                        <Button size="sm" className="gap-1 bg-green-600 hover:bg-green-700 text-white" disabled={busy === r.id} onClick={() => checkIn(r)}><Check className="h-4 w-4" /> Check in</Button>
-                        <Button size="sm" variant="ghost" onClick={() => setReceivingId(null)}>Cancel</Button>
+                        <Button size="sm" className="gap-1 bg-green-600 hover:bg-green-700 text-white" disabled={busy === r.id} onClick={() => checkIn(receiving!)}><Check className="h-4 w-4" /> Check in</Button>
+                        <Button size="sm" variant="ghost" onClick={() => setReceiving(null)}>Cancel</Button>
                       </div>
                     ) : (
                       <div className="flex items-center gap-1 justify-end">
@@ -624,7 +668,7 @@ const ProducaoStatus = () => {
           </div>
           <DialogFooter>
             <Button variant="ghost" onClick={() => setEditRow(null)}>Cancel</Button>
-            <Button onClick={saveEdit}>Save changes</Button>
+            <Button disabled={!!busy} onClick={saveEdit}>Save changes</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -636,7 +680,7 @@ const ProducaoStatus = () => {
           <Textarea rows={6} value={notesText} onChange={(e) => setNotesText(e.target.value)} placeholder="Write a note about this container/order…" />
           <DialogFooter>
             <Button variant="ghost" onClick={() => setNotesRow(null)}>Close</Button>
-            <Button onClick={saveNotes}>Save</Button>
+            <Button disabled={!!busy} onClick={saveNotes}>Save</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

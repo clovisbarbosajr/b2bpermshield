@@ -724,18 +724,12 @@ const OrderDetail = () => {
   const handleDeleteOrder = async () => {
     if (!order) return;
     if (!confirm("Are you sure you want to delete this order? This cannot be undone.")) return;
-    // DOIS deletes em sequencia. Se o segundo falhar, os ITENS ja foram e sobra
-    // um pedido com total e nenhuma linha — e a tela dizia "Order deleted".
-    // Falhar no primeiro tambem: antes seguia direto e apagava o pedido pai,
-    // deixando os itens orfaos.
-    const { error: itErr } = await supabase.from("pedido_itens").delete().eq("pedido_id", order.id);
-    if (itErr) {
-      toast.error("Could not delete the order items — nothing was removed: " + itErr.message);
-      return;
-    }
-    const { error: pedErr } = await supabase.from("pedidos").delete().eq("id", order.id);
-    if (pedErr) {
-      toast.error("The items were removed but the order itself could not be deleted: " + pedErr.message);
+    // Um DELETE so, atomico: a cascata leva os itens e o gatilho do pedido devolve
+    // a reserva. Item de pedido fechado nao pode ser apagado sozinho (gatilho).
+    // `.select`: um DELETE barrado pela RLS volta sem erro e com 0 linhas.
+    const { data: gone, error } = await supabase.from("pedidos").delete().eq("id", order.id).select("id");
+    if (error || !gone?.length) {
+      toast.error("Could not delete the order: " + (error?.message ?? NOTHING_CHANGED));
       return;
     }
     toast.success("Order deleted");

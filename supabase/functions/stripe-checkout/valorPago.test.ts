@@ -326,7 +326,7 @@ describe("Checkout: cartao", () => {
   });
 
   // EXECUTA o trecho real da tela, da confirmacao do cartao ate antes do "succeeded".
-  async function cartao(confirmacao: any, abandonoErro: unknown = null) {
+  async function cartao(confirmacao: any, abandonoErro: unknown = null, motivo = "") {
     const trecho = fatiaEntre(tela, "const pagamentoIncerto = () => {", "if (paymentIntent?.status === \"succeeded\")", 50);
     const js = ts.transpileModule(`async function f() {
 ${trecho}
@@ -339,7 +339,8 @@ return "segue";
       supabase: { functions: { invoke: async (_f: string, a: any) => { anota("invoke:" + a.body.action); return { error: abandonoErro }; } } },
       stripeRef: { current: { confirmCardPayment: async () => confirmacao } },
       cardElementRef: { current: {} }, orderPlacedRef: { current: false },
-      piData: { client_secret: "sec", payment_intent_id: "pi_ref" }, pedido: { id: "p1" },
+      piData: { client_secret: "sec", payment_intent_id: "pi_ref" }, pedido: { id: "p1", numero: 7 },
+      motivoDaEdge: async () => motivo,
       desfazerPedido: async () => anota("desfazer"), clearCart: () => anota("limpar"),
       navigate: (to: string) => anota("ir:" + to), setLoading: () => {}, console: { error() {} },
     };
@@ -352,6 +353,23 @@ return "segue";
     const r = await cartao(recusado);
     expect(r.passos).toEqual(["invoke:abandon_payment_intent", "toast:Payment failed: declined", "desfazer"]);
   });
+
+  it("funcao antiga e cartao recusado: avisa a falha, mantem o carrinho e nao desfaz", async () => {
+    const r = await cartao({ error: { message: "declined", type: "card_error" } }, { message: "400" }, "Unknown action. Use: x");
+    expect(r.passos).toHaveLength(2);
+    expect(r.passos[1]).toMatch(/Payment failed: declined.*Order #7/);
+    expect(r.colocado).toBe(false);
+  });
+
+  for (const [nome, error] of [
+    ["erro de rede", { message: "x", type: "api_connection_error" }],
+    ["intencao ja paga", { message: "x", type: "card_error", payment_intent: { status: "succeeded" } }],
+  ] as [string, any][]) {
+    it(`funcao antiga e ${nome}: continua incerto`, async () => {
+      const r = await cartao({ error }, { message: "400" }, "Unknown action. Use: x");
+      expect(r.passos.join()).toContain("Do NOT pay again");
+    });
+  }
 
   for (const [nome, confirmacao, erro, antes] of [
     ["abandono recusado", recusado, { message: "409" }, ["invoke:abandon_payment_intent"]],
